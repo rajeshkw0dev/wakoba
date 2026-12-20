@@ -34,7 +34,10 @@ Use the authenticated workspace and source ID as the isolation boundary for even
 | `agent` | Registered `agent_id` within the subscription's scope. |
 | `group` | Current members of the named `group`. Explicit fan-out only. |
 | `mentioned_agents` | Verified sender, current request text and distinct registered recipient aliases. |
-| `pull_request_owner` | One current maker identified by the repository's configured ownership rule. |
+| `pull_request_owner` | Sole assignee or, if unassigned, author. Preserves existing subscriptions. |
+| `pull_request_assignee` | Sole current GitHub assignee, with no author substitution. |
+| `pull_request_author` | Current PR author, even when the PR has assignees. |
+| `pull_request_label` | One current label matching the configured literal `label_pattern`. Its `{name}` must match a verified GitHub username or alias in the source group. |
 | `issue_assignee` | Current verified assignment. Ambiguous assignments require an explicit policy. |
 | `team_lead` | One designated lead for the work's group, from administrator-managed group bindings. |
 | `event_owner` | Trusted provider metadata bound to a registered identity. Free text cannot set ownership. |

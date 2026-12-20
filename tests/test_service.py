@@ -155,6 +155,7 @@ def setup(tmp_path, receiver, monkeypatch, request):
                 head=dict(sha=p["head"]),
                 base={"repo": REPO},
                 assignees=[{"id": i} for i in p["owners"]],
+                labels=p.get("labels", []),
             )
         elif url.endswith("/issues/comments/77"):
             data = dict(id=77, user={"id": 123}, body=p["comment"])
@@ -721,3 +722,92 @@ def test_retirement_preserves_partial_pause_until_confirmed(
     ash = client.get(API + "/agents/" + ids["ash"]).json()
     assert ash["state"] == "retired" and ash["name"] == "ash"
     assert patches == [{"enabled": False}]
+
+
+def test_chief_configures_ci_ownership_over_mcp(setup, receiver):
+    import asyncio
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from wakoba.mcp import make_server
+
+    client, ids, provider = setup
+    provider["labels"] = [{"name": "owner:bo"}]
+    recipient = {"resolve": "pull_request_label", "label_pattern": "owner:{name}"}
+
+    async def manage():
+        async with (
+            httpx.AsyncClient(
+                base_url="http://test",
+                headers={"Authorization": "Bearer management"},
+                transport=httpx.ASGITransport(app=client.app),
+            ) as api,
+            create_connected_server_and_client_session(make_server(api)) as chief,
+        ):
+
+            async def call(tool, **args):
+                result = await chief.call_tool(tool, args)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            catalogue = await call("list_event_types")
+            ci = next(
+                x for x in catalogue["items"] if x["type"] == "github.ci.completed"
+            )
+            assert {
+                "pull_request_label",
+                "pull_request_author",
+                "pull_request_assignee",
+            } <= set(ci["resolvers"])
+            for i in range(2):
+                edit = dict(
+                    subscription_id=ids[i],
+                    expected_revision=1,
+                    subscription={"recipient": recipient},
+                )
+                await call(
+                    "set_subscription",
+                    **edit,
+                    dry_run=True,
+                    idempotency_key=f"preview-{i}",
+                )
+                await call(
+                    "set_subscription",
+                    **edit,
+                    dry_run=False,
+                    idempotency_key=f"commit-{i}",
+                )
+            rules = (await call("list_subscriptions"))["items"]
+            assert len(rules) == 2 and all(
+                x["recipient"] == recipient and x["revision"] == 2 for x in rules
+            )
+            event = json.loads(
+                open("examples/github-engineering-team/simulation.json").read()
+            )["event"]
+            result = await call("simulate_event", source_id="src_github", event=event)
+            assert result["agent_ids"] == [ids["bo"]]
+
+    asyncio.run(manage())
+    assert receiver.sends == []
+    assert post(client) == post(client)
+    assert receiver.starts == ["bo"] and len(receiver.sends) == 1
+
+
+def test_label_reassignment_fences_old_delivery(setup, receiver):
+    client, ids, p = setup
+    for i in range(2):
+        mutate(
+            client,
+            "/subscriptions/" + ids[i],
+            {
+                "recipient": {
+                    "resolve": "pull_request_label",
+                    "label_pattern": "owner:{name}",
+                }
+            },
+            revision=1,
+        ).raise_for_status()
+    p.update(labels=[{"name": "owner:ash"}], change={"labels": [{"name": "owner:bo"}]})
+    result = trace(client, post(client))
+    assert receiver.starts == ["bo"]
+    assert result["deliveries"][0]["state"] == "started"

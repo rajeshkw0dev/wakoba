@@ -48,6 +48,14 @@ def _text(value):
     return value
 
 
+_PR_RESOLVERS = (
+    "pull_request_owner",
+    "pull_request_author",
+    "pull_request_assignee",
+    "pull_request_label",
+)
+
+
 def event_types(provider):
     static = ["agent", "group", "team_lead"]
     if provider == "generic":
@@ -63,7 +71,7 @@ def event_types(provider):
                 "pull_request_open",
                 "exclude_workflows",
             ],
-            "resolvers": [*static, "pull_request_owner"],
+            "resolvers": [*static, *_PR_RESOLVERS],
         },
         **{
             kind: {
@@ -262,8 +270,6 @@ def _check_ci(source, data):
         return "repository_changed", []
     if pr["state"] != "open" or pr.get("merged"):
         return "pr_closed", []
-    if not isinstance(pr["assignees"], list):
-        raise TypeError("Missing assignee evidence")
     if pr["head"]["sha"] != data["head_sha"]:
         return "obsolete_head", []
 
@@ -303,12 +309,33 @@ def _check_ci(source, data):
     if data.get("workflow_name") and current.get("name") != data["workflow_name"]:
         return "workflow_changed", []
     data["workflow_name"] = _text(current["name"])
-    return None, [
-        str(_positive(user["id"])) for user in pr["assignees"] or [pr["user"]]
-    ]
+    return None, pr
 
 
-def _resolve(resolver, members, lead, owners, data):
+def _pr_owners(resolver, pr):
+    """Use only fresh provider evidence. A missing field is not an empty list."""
+    mode = resolver["resolve"]
+    if mode == "pull_request_label":
+        if not isinstance(pr["labels"], list):
+            raise TypeError("Missing label evidence")
+        prefix, suffix = resolver["label_pattern"].casefold().split("{name}")
+        names = []
+        for label in pr["labels"]:
+            name = _text(label["name"]).casefold()
+            if name.startswith(prefix) and name.endswith(suffix):
+                names.append(name[len(prefix) : len(name) - len(suffix)])
+        return names
+    if mode == "pull_request_author":
+        return [str(_positive(pr["user"]["id"]))]
+    users = pr["assignees"]
+    if not isinstance(users, list):
+        raise TypeError("Missing assignee evidence")
+    if mode == "pull_request_owner" and not users:
+        users = [pr["user"]]
+    return [str(_positive(user["id"])) for user in users]
+
+
+def _resolve(resolver, members, lead, pr, data):
     mode = resolver["resolve"]
     if mode == "agent":
         return {resolver["agent_id"]}, None
@@ -319,6 +346,7 @@ def _resolve(resolver, members, lead, owners, data):
             aid for aid, a in members.items() if resolver["group"] in a["groups"]
         }, None
 
+    owners = _pr_owners(resolver, pr) if mode in _PR_RESOLVERS else []
     targets = set()
     for aid, agent in members.items():
         identities = [
@@ -331,15 +359,17 @@ def _resolve(resolver, members, lead, owners, data):
         ):
             continue
         for identity in identities:
-            if mode == "pull_request_owner" and identity["external_id"] in owners:
-                targets.add(aid)
-            if mode == "mentioned_agents":
+            if mode in {"mentioned_agents", "pull_request_label"}:
                 names = {name.casefold() for name in identity.get("aliases", [])}
                 if "username" in identity:
                     names.add(identity["username"].casefold())
-                if names.intersection(data["mentions"]):
+                if names.intersection(
+                    owners if mode == "pull_request_label" else data["mentions"]
+                ):
                     targets.add(aid)
-    if mode == "pull_request_owner":
+            elif identity["external_id"] in owners:
+                targets.add(aid)
+    if mode in _PR_RESOLVERS:
         if len(owners) > 1 or len(targets) > 1:
             return set(), "owner_ambiguous"
         if not targets:
@@ -401,10 +431,10 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
     ]
     if not matched:
         return result("unmatched", "no_subscription")
-    owners = []
+    pr = None
     try:
         if typ == CI:
-            stale, owners = _check_ci(source, data)
+            stale, pr = _check_ci(source, data)
             if stale:
                 return result("ignore", stale)
             workflow = {str(data["workflow_id"]), data.get("workflow_name")}
@@ -435,9 +465,18 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
     reasons = set()
     for rule in matched:
         policy = rule["delivery"]
-        targets, diagnostic = _resolve(rule["recipient"], members, lead, owners, data)
+        try:
+            targets, diagnostic = _resolve(rule["recipient"], members, lead, pr, data)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return result("blocked", "provider_unavailable")
         if diagnostic:
-            # One diagnostic to the designated lead, never a speculative assignment.
+            # Preserve the legacy resolver's lead advisory. Explicit strategies
+            # require an opt-in before an ambiguous result can wake the lead.
+            if (
+                rule["recipient"]["resolve"] != "pull_request_owner"
+                and policy["fallback"] != "team_lead"
+            ):
+                return result("blocked", diagnostic)
             targets = {lead}
             reasons.add(diagnostic)
         for target in targets:
