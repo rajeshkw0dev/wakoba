@@ -1,0 +1,24 @@
+{
+  "id": "agt_maker",
+  "name": "Ash",
+  "state": "paused",
+  "availability": "available",
+  "groups": [
+    "engineering"
+  ],
+  "destination_id": "dst_runtime",
+  "external_id": "runtime_ash",
+  "fallback_agent_id": "agt_lead",
+  "identities": [
+    {
+      "provider": "github",
+      "external_id": "10001",
+      "username": "example-ash",
+      "aliases": [
+        "ash"
+      ],
+      "verified": true
+    }
+  ],
+  "revision": 4
+}
