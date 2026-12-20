@@ -214,7 +214,9 @@ def _validate_rule(state, config, actor, sub):
             raise Error(403, "group_forbidden")
         if agent["state"] == "retired" and sub["enabled"]:
             raise Error(409, "agent_retired")
-    if sub["delivery"]["acknowledgement"] == "execution_completed":
+    if sub["delivery"]["acknowledgement"] == "execution_completed" and not config.get(
+        "completion_evidence"
+    ):
         raise Error(422, "unsupported_acknowledgement")
 
 
@@ -261,9 +263,11 @@ def _discovery(config, actor, resource, query):
                 "revision": 1,
                 "name": "HTTP runtime",
                 "type": "http",
-                "transport": "direct",
+                "transport": "outpost" if "outpost" in config else "direct",
                 "enabled": True,
-                "acknowledgement": "execution_started",
+                "acknowledgement": "execution_completed"
+                if config.get("completion_evidence")
+                else "execution_started",
             }
         ]
     result = []

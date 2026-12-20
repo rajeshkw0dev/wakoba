@@ -424,3 +424,26 @@ def test_revoked_identity_is_not_trusted_on_restart(tmp_path, receiver):
     with TestClient(create_app(config, database), headers=auth) as client:
         record = client.get(path).json()
         assert record["revision"] == 2 and not record["identities"][0]["verified"]
+
+
+def test_merged_while_paused_never_starts(setup, receiver, monkeypatch, tmp_path):
+    from wakoba import dispatch
+
+    client, ids, provider = setup
+    held = []
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "process", lambda *args: held.append(args))
+        eid = post(client)
+    path = API + "/agents/" + ids["ash"]
+    for action, revision in [("pause", 1), ("resume", 2)]:
+        client.post(
+            path + "/" + action,
+            json={"reason": "availability"},
+            headers={"Idempotency-Key": action, "If-Match": f'"{revision}"'},
+        ).raise_for_status()
+        provider["state"] = "closed"
+    dispatch.process(*held[0])
+    (d,) = trace(client, eid)["deliveries"]
+    assert (
+        d["state"] == "superseded" and d["reason"] == "pr_closed" and not receiver.sends
+    )

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Wakoba
-  version: 0.1.0-draft
+  version: 0.2.0-draft
   description: |
     Proposed wire contract. No server is published. Only /hooks/* belongs on public ingress.
     Use scoped bearer credentials over TLS on private management endpoints. Authorization
@@ -525,6 +525,17 @@ paths:
           content:
             application/json: { schema: { $ref: '#/components/schemas/DeliveryPage' } }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/deliveries/{id}/recovery:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getRecovery
+      summary: Inspect the delivery schedule, evidence and diagnostic
+      responses:
+        '200':
+          description: Scoped recovery history. Times are Unix seconds.
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Recovery' } }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/deliveries/{id}:
     parameters: [{ $ref: '#/components/parameters/Id' }]
     get:
@@ -925,6 +936,35 @@ components:
       properties:
         receipt_id: { $ref: '#/components/schemas/Id' }
         duplicate: { type: boolean }
+    Recovery:
+      type: object
+      required: [delivery_id, parent, mode, due, deadline, transport, ack, observations, incident]
+      properties:
+        delivery_id: { $ref: '#/components/schemas/Id' }
+        parent: { type: [string, 'null'] }
+        mode: { enum: [ready, lookup, done, uncertain, rejected] }
+        due: { type: [number, 'null'] }
+        deadline: { type: number }
+        transport: { enum: [http, outpost] }
+        ack: { $ref: '#/components/schemas/Acknowledgement' }
+        observations:
+          type: array
+          items:
+            type: object
+            required: [at, attempt, outcome, revisions]
+            properties:
+              at: { type: number }
+              attempt: { type: integer, minimum: 0 }
+              outcome: { type: string }
+              revisions:
+                type: object
+                additionalProperties: { type: [integer, 'null'] }
+        incident:
+          type: [object, 'null']
+          required: [at, reason]
+          properties:
+            at: { type: number }
+            reason: { type: string }
     Execution:
       type: object
       description: Created only on confirmed start. A reserved runtime ID alone does not create an execution.
