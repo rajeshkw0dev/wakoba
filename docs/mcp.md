@@ -1,8 +1,6 @@
 # Wakoba MCP contract
 
-**Proposal only.** The [tool catalogue](../contracts/mcp/tools.json) is the `result` of a complete, unpaginated `tools/list` response for a principal with all Wakoba tool permissions. It is suitable for reviewing schemas before a server exists. No calls in this document contact a service.
-
-The proposed server name is `wakoba`. Use [Streamable HTTP](https://modelcontextprotocol.io/specification/latest/basic/transports) at a private `/mcp` endpoint. A local stdio transport can expose the same tools. This interface manages routing. It does not run a listener inside every agent or forward webhook bodies into model context.
+The [stdio server](local.md) exposes the [14-tool catalogue](../contracts/mcp/tools.json) to a fully authorized Chief with [Rerun](rerun.md) configured. Other callers discover the subset allowed by their role and runtime. The server uses the same authenticated REST operations as other clients. Streamable HTTP is a future option.
 
 ## Discovery and authority
 

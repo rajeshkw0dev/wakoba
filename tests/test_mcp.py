@@ -9,7 +9,7 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from wakoba.mcp import READ_TOOLS, RECOVERY_TOOLS, WRITE_TOOLS, make_server
+from wakoba.mcp import ADMIN_TOOLS, READ_TOOLS, RECOVERY_TOOLS, WRITE_TOOLS, make_server
 
 
 def example(name):
@@ -293,5 +293,104 @@ def test_transfer_and_recovery_use_exact_preconditions():
             invalid = await session.call_tool("recover_delivery", args)
             assert invalid.isError
         assert len(requests) == 5
+
+    exercise(respond, check)
+
+
+def test_overview_scopes_destination_page_and_redacts_runtime_details():
+    health = {
+        "status": "degraded",
+        "active_agents": 2,
+        "pending_deliveries": 1,
+        "failed_deliveries": 3,
+    }
+    destination = {"id": "studio", "revision": 4, "enabled": True}
+
+    def respond(req):
+        assert req.method == "GET"
+        if req.url.path == "/api/v1/capabilities":
+            return httpx.Response(200, json={"permissions": list(READ_TOOLS)})
+        if req.url.path == "/api/v1/health":
+            assert not req.url.params
+            return httpx.Response(200, json={**health, "debug": "private-detail"})
+        assert req.url.path == "/api/v1/destinations"
+        assert dict(req.url.params) == {"limit": "1", "cursor": "page2"}
+        return httpx.Response(
+            200,
+            json={
+                "items": [{**destination, "credential_ref": "private-detail"}],
+                "next_cursor": "page3",
+            },
+        )
+
+    async def check(session):
+        tools = {tool.name for tool in (await session.list_tools()).tools}
+        assert "router_overview" in tools and "reconcile_agents" not in tools
+        result = await session.call_tool(
+            "router_overview", {"limit": 1, "cursor": "page2"}
+        )
+        assert result.structuredContent == {
+            **health,
+            "destinations": {"items": [destination], "next_cursor": "page3"},
+        }
+        assert "private-detail" not in result.content[0].text
+
+    exercise(respond, check)
+
+
+def test_reconcile_requires_destination_revision_and_applies_guards():
+    requests = []
+
+    def respond(req):
+        if req.url.path == "/api/v1/capabilities":
+            return httpx.Response(
+                200, json={"permissions": list(READ_TOOLS + ADMIN_TOOLS)}
+            )
+        requests.append(req)
+        assert req.method == "POST" and req.url.path == "/api/v1/agents/reconcile"
+        assert json.loads(req.content) == {"destination_id": "studio"}
+        if req.headers["If-Match"] != '"4"':
+            return httpx.Response(412, json={"message": "private-detail"})
+        return httpx.Response(
+            200,
+            json={
+                "dry_run": req.url.params["dry_run"] == "true",
+                "resource_id": "studio",
+                "revision": 4,
+                "affected": 1,
+                "conflicts": [],
+                "warnings": [],
+            },
+        )
+
+    async def check(session):
+        assert "reconcile_agents" in {
+            t.name for t in (await session.list_tools()).tools
+        }
+        args = {
+            "destination_id": "studio",
+            "dry_run": True,
+            "idempotency_key": "preview",
+        }
+        invalid = await session.call_tool("reconcile_agents", args)
+        assert invalid.isError and not requests
+        stale = await session.call_tool(
+            "reconcile_agents", {**args, "expected_revision": 3}
+        )
+        assert stale.isError and "412" in stale.content[0].text
+        assert "private-detail" not in stale.content[0].text
+        for dry, key in [(True, "preview-4"), (False, "apply-4")]:
+            result = await session.call_tool(
+                "reconcile_agents",
+                {
+                    **args,
+                    "expected_revision": 4,
+                    "dry_run": dry,
+                    "idempotency_key": key,
+                },
+            )
+            assert result.structuredContent["dry_run"] is dry
+            assert requests[-1].headers["Idempotency-Key"] == key
+            assert requests[-1].url.params["dry_run"] == str(dry).lower()
 
     exercise(respond, check)

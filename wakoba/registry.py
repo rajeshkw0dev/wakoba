@@ -115,6 +115,10 @@ def _write_agent(state, config, actor, path, body, revision, query):
             "fallback_agent_id": None,
         }
         agent.update(body)
+        if "rerun" in config:
+            if agent["external_id"] not in config["rerun"]["tokens"]:
+                raise Error(403, "runtime_forbidden")
+            agent["availability"] = "unknown"
         if agent["destination_id"] != config["destination_id"]:
             raise Error(403, "destination_forbidden")
     else:
@@ -255,14 +259,14 @@ def _write_rule(state, config, actor, path, method, body, revision, query):
     return _mutation(rule, query)
 
 
-def _discovery(config, actor, resource, query):
+def _discovery(state, config, actor, resource, query):
     if resource == "destinations":
         return [
             {
                 "id": config["destination_id"],
-                "revision": 1,
-                "name": "HTTP runtime",
-                "type": "http",
+                "revision": state.get("destination_revision", 1),
+                "name": "Rerun" if "rerun" in config else "HTTP runtime",
+                "type": "rerun" if "rerun" in config else "http",
                 "transport": "outpost" if "outpost" in config else "direct",
                 "enabled": True,
                 "acknowledgement": "execution_completed"
@@ -330,7 +334,7 @@ def handle(state, config, actor, method, path, query, body, revision):
         elif resource in {"sources", "destinations", "event-types"} and (
             not parts or len(parts) == 1 and resource != "event-types"
         ):
-            rows = _discovery(config, actor, resource, query)
+            rows = _discovery(state, config, actor, resource, query)
         else:
             raise Error(404, "not_found")
         if not parts:

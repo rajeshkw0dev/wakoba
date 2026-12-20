@@ -93,6 +93,10 @@ def _evidence(response, delivery_id, *, lookup):
 
 def send(config, body):
     """Outpost owns all downstream retries. Never consume its response as a runtime receipt."""
+    if "rerun" in config:
+        from . import rerun
+
+        return rerun.send(config, body)
     delivery_id = body["delivery_id"]
     if "outpost" in config:
         outpost = config["outpost"]

@@ -69,7 +69,7 @@ def mutate(client, path, body, key=None, revision=None):
 
 
 @pytest.fixture
-def setup(tmp_path, receiver, monkeypatch):
+def setup(tmp_path, receiver, monkeypatch, request):
     config = dict(
         actors=[
             dict(id="chief", role="chief", sources=["src_github"], token="management")
@@ -91,6 +91,23 @@ def setup(tmp_path, receiver, monkeypatch):
             )
         },
     )
+    if getattr(request, "param", None) == "rerun":
+        config["receiver"] = config["receiver"].removesuffix("/wake")
+        config["rerun"] = {
+            "slug": "wake",
+            "tokens": {aid: "trigger-" + aid for aid in config["memberships"]},
+        }
+        config["actors"][0]["runtime_control"] = True
+        config["actors"].append(
+            dict(
+                id="team",
+                role="lead",
+                groups=["engineering"],
+                sources=["src_github"],
+                token="team-token",
+            )
+        )
+        receiver.config = config
     db = tmp_path / "router.db"
     for i, name in enumerate(("ash", "bo", "sam"), 10001):
         config["identities"][name] = [
@@ -447,3 +464,253 @@ def test_merged_while_paused_never_starts(setup, receiver, monkeypatch, tmp_path
     assert (
         d["state"] == "superseded" and d["reason"] == "pr_closed" and not receiver.sends
     )
+
+
+def engine_fixture(receiver, monkeypatch):
+    config = receiver.config
+    rows = {aid: dict(id=aid, name=aid, status="idle") for aid in config["memberships"]}
+    disabled = set()
+    patches = []
+
+    def engine(method, url, **kw):
+        assert kw["headers"] == {"Authorization": "Bearer local-receiver"}
+        path = url.removeprefix(config["receiver"] + "/agents")
+        if not path:
+            return httpx.Response(200, json=dict(agents=list(rows.values())))
+        aid = path.split("/")[1]
+        if method == "PATCH":
+            patches.append(kw["json"])
+            if getattr(receiver, "fail", False):
+                raise httpx.ReadTimeout("no confirmation")
+            (disabled.discard if kw["json"]["enabled"] else disabled.add)(aid)
+        if path == f"/{aid}":
+            return httpx.Response(
+                200, json=dict(id=aid, config=dict(enabled=aid not in disabled))
+            )
+        if path == f"/{aid}/triggers/wake":
+            return httpx.Response(
+                200,
+                json=dict(
+                    slug="wake",
+                    enabled=True,
+                    methods=["POST"],
+                    deliveryHeader="X-Delivery",
+                ),
+            )
+        if path == f"/{aid}/triggers/wake/fire":
+            assert method == "POST" and aid not in disabled
+            payload = kw["json"]
+            assert payload["token"] == "trigger-" + aid
+            assert (
+                payload["headers"]["x-delivery"]
+                == json.loads(payload["body"])["delivery_id"]
+            )
+            receiver.starts.append(aid)
+            if getattr(receiver, "drop_receipt", False):
+                raise httpx.ReadTimeout("lost fire acknowledgement")
+            return httpx.Response(
+                202, json=dict(runId="run1", sessionId="session1", triggerSlug="wake")
+            )
+        assert path == f"/{aid}/runs/run1" and receiver.starts == [aid]
+        return httpx.Response(
+            200,
+            json=dict(
+                id="run1",
+                agentId=aid,
+                status="running",
+                triggerSlug="wake",
+                startedAt="2026-01-21T08:31:00Z",
+            ),
+        )
+
+    monkeypatch.setattr(httpx, "request", engine)
+    return rows, disabled, patches
+
+
+def action(client, path, rev, key, preview=False, auth="management"):
+    return client.post(
+        API + "/agents/" + path,
+        headers={
+            "If-Match": f'"{rev}"',
+            "Idempotency-Key": key,
+            "Authorization": "Bearer " + auth,
+        },
+        params={"dry_run": preview},
+        json={"destination_id": "dst_runtime"}
+        if path == "reconcile"
+        else {"reason": "test"},
+    )
+
+
+@pytest.mark.parametrize("setup", ["rerun"], indirect=True)
+def test_runtime_lifecycle(setup, receiver, monkeypatch):
+    client, ids, _ = setup
+    rows, disabled, patches = engine_fixture(receiver, monkeypatch)
+
+    def ash():
+        return next(
+            a
+            for a in client.get(API + "/agents").json()["items"]
+            if a["id"] == ids["ash"]
+        )
+
+    assert ash()["availability"] == "unknown"
+    rows["ash"].update(name="Renamed", status="busy")
+    del rows["bo"]
+    disabled.add("sam")
+    assert (
+        action(client, "reconcile", 1, "denied", auth="team-token").status_code == 403
+    )
+    assert action(client, "reconcile", 1, "preview", True).json()["affected"] == 2
+    assert ash()["revision"] == 1
+    applied = action(client, "reconcile", 1, "apply").json()
+    assert applied == action(client, "reconcile", 1, "apply").json()
+    assert action(client, "reconcile", 1, "stale").status_code == 412
+    assert ash()["name"] == "Renamed" and ash()["identities"][0]["username"] == "ash"
+    assert {
+        a["external_id"]: a["availability"]
+        for a in client.get(API + "/agents").json()["items"]
+    } == {"ash": "busy", "sam": "offline", "bo": "unknown"}
+    receiver.fail = True
+    pause = ids["ash"] + "/pause"
+    assert action(client, pause, 2, "dry", True).is_success and not patches
+    partial = action(client, pause, 2, "pause").json()
+    assert partial["warnings"] and ash()["state"] == "paused"
+    assert client.get(API + "/health").json()["status"] == "degraded"
+    assert any(
+        r["action"] == "runtime_disable" and r["outcome"] == "partial"
+        for r in client.get(API + "/audit").json()["items"]
+    )
+    assert action(client, pause, 2, "pause").json() == partial and patches == [
+        {"enabled": False}
+    ]
+    assert action(client, "reconcile", 2, "refresh").json()["warnings"]
+    assert ash()["state"] == "paused"
+    assert (
+        action(
+            client,
+            ids["ash"] + "/resume",
+            ash()["revision"],
+            "blocked",
+            auth="team-token",
+        ).status_code
+        == 409
+    )
+    receiver.fail = False
+    assert not action(client, pause, ash()["revision"], "again").json()["warnings"]
+    assert ash()["availability"] == "offline"
+    assert not action(
+        client, ids["ash"] + "/resume", ash()["revision"], "resume"
+    ).json()["warnings"]
+    assert ash()["state"] == "enabled" and ash()["availability"] == "busy"
+    assert post(client)
+    assert receiver.starts == ["ash"]
+
+
+@pytest.mark.parametrize("setup", ["rerun"], indirect=True)
+@pytest.mark.parametrize("obsolete", [True, False])
+def test_rerun_ci_trace(setup, receiver, monkeypatch, tmp_path, obsolete):
+    import asyncio
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from wakoba import dispatch, recovery
+    from wakoba.mcp import make_server
+
+    client, ids, provider = setup
+    _, disabled, _ = engine_fixture(receiver, monkeypatch)
+    assert action(client, "reconcile", 1, "sync").is_success
+    disabled.add("ash")
+    if obsolete:
+        provider["head"] = "H3"
+    eid = post(client)
+    assert post(client) == eid
+    db = tmp_path / "router.db"
+    config = receiver.config
+    clock = recovery.clock() + 1
+    monkeypatch.setattr(recovery, "clock", lambda: clock)
+    dispatch.sweep(db, config)
+    clock += 31
+    app = create_app(config, db)
+    dispatch.sweep(db, config)
+    result = trace(client, eid)
+
+    async def check():
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://local",
+                headers={"Authorization": "Bearer management"},
+            ) as api,
+            create_connected_server_and_client_session(make_server(api)) as session,
+        ):
+            output = await session.call_tool("trace_event", {"event_id": eid})
+            assert not output.isError
+            [item] = output.structuredContent["items"]
+            assert item["reason"] == result["reason"]
+            assert [(d["agent_id"], d["state"]) for d in item["deliveries"]] == [
+                (d["agent_id"], d["state"]) for d in result["deliveries"]
+            ]
+
+    asyncio.run(check())
+    if obsolete:
+        assert (
+            result["reason"] == "obsolete_head"
+            and not receiver.starts
+            and not result["deliveries"]
+        )
+    else:
+        assert receiver.starts == ["sam"]
+        [started] = [d for d in result["deliveries"] if d["state"] == "started"]
+        assert started["agent_id"] == ids["sam"]
+        assert (
+            client.get(API + "/executions/" + started["execution_id"]).json()[
+                "started_at"
+            ]
+            == "2026-01-21T08:31:00Z"
+        )
+
+
+@pytest.mark.parametrize("setup", ["rerun"], indirect=True)
+def test_lost_rerun_receipt_never_wakes_replacement(
+    setup, receiver, monkeypatch, tmp_path
+):
+    from wakoba import dispatch, recovery
+
+    client, ids, _ = setup
+    engine_fixture(receiver, monkeypatch)
+    assert action(client, "reconcile", 1, "sync").is_success
+    receiver.drop_receipt = True
+    eid = post(client)
+    assert receiver.starts == ["ash"]
+    clock = recovery.clock() + recovery.WINDOW + 1
+    monkeypatch.setattr(recovery, "clock", lambda: clock)
+    for _ in range(2):
+        dispatch.sweep(tmp_path / "router.db", receiver.config)
+    [d] = trace(client, eid)["deliveries"]
+    assert d["state"] == "dead_lettered" and d["execution_id"] is None
+    assert d["reason"] == "start_unconfirmed" and d["agent_id"] == ids["ash"]
+    assert receiver.starts == ["ash"]
+
+
+@pytest.mark.parametrize("setup", ["rerun"], indirect=True)
+def test_retirement_preserves_partial_pause_until_confirmed(
+    setup, receiver, monkeypatch
+):
+    client, ids, _ = setup
+    rows, disabled, patches = engine_fixture(receiver, monkeypatch)
+    assert action(client, "reconcile", 1, "sync").is_success
+    receiver.fail = True
+    assert action(client, ids["ash"] + "/pause", 2, "pause").json()["warnings"]
+    assert action(client, ids["ash"] + "/retire", 3, "retire").is_success
+    assert action(client, "reconcile", 2, "still-pending").json()["warnings"]
+    assert client.get(API + "/health").json()["status"] == "degraded"
+
+    disabled.add("ash")
+    rows["ash"]["name"] = "Changed after retirement"
+    result = action(client, "reconcile", 3, "confirmed").json()
+    assert result["affected"] == 1 and not result["warnings"]
+    assert client.get(API + "/health").json()["status"] == "healthy"
+    ash = client.get(API + "/agents/" + ids["ash"]).json()
+    assert ash["state"] == "retired" and ash["name"] == "ash"
+    assert patches == [{"enabled": False}]

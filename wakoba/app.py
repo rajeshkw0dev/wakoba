@@ -35,6 +35,11 @@ def check_config(config):
     validate("Id", config["destination_id"])
     secrets = [config["receiver_token"]]
     check_transport(config)
+    if "rerun" in config:
+        from . import rerun
+
+        rerun.check(config)
+        secrets.extend(config["rerun"]["tokens"].values())
     if "outpost" in config:
         secrets.append(config["outpost"]["token"])
     principals = set()
@@ -57,6 +62,8 @@ def check_config(config):
             raise ValueError("Missing team scope")
         if actor["role"] == "agent":
             validate("Id", actor.get("agent_id"))
+        if actor.get("runtime_control") and actor["role"] not in {"admin", "chief"}:
+            raise ValueError("Runtime control requires admin or chief")
         principals.add(actor["id"])
         secrets.append(actor["token"])
     for sid, source in config["sources"].items():
@@ -219,5 +226,10 @@ def factory():
             source["token"] = os.environ[source.pop("token_env")]
     if "outpost" in cfg:
         cfg["outpost"]["token"] = os.environ[cfg["outpost"].pop("token_env")]
+    if "rerun" in cfg:
+        options = cfg["rerun"]
+        options["tokens"] = {
+            aid: os.environ[name] for aid, name in options.pop("token_envs").items()
+        }
     cfg["receiver_token"] = os.environ[cfg.pop("receiver_token_env")]
     return create_app(cfg, os.environ.get("WAKOBA_DB", "wakoba.db"))

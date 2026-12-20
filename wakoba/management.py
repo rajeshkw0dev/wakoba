@@ -3,10 +3,15 @@
 import hashlib
 import json
 import re
+from threading import Lock
 
-from . import controls, registry, routing
+from . import controls, registry, rerun, routing, runtime
 from .common import Error, page, validate
 from .store import audit, snapshot, transaction
+
+# One process per workspace. Serialize lifecycle changes across the remote PATCH
+# without holding a SQLite transaction or blocking reads and dispatch.
+_lifecycle = Lock()
 
 
 def allowed(config, actor, sid):
@@ -187,7 +192,7 @@ def history(db, state, config, actor, path, query):
 
 
 def manage(database, config, actor, method, path, query, body, headers):
-    from .mcp import READ_TOOLS, RECOVERY_TOOLS, WRITE_TOOLS
+    from .mcp import ADMIN_TOOLS, READ_TOOLS, RECOVERY_TOOLS, WRITE_TOOLS
 
     writer = actor["role"] in {"admin", "chief", "lead"}
     can_recover = (
@@ -200,6 +205,11 @@ def manage(database, config, actor, method, path, query, body, headers):
             transports=["outpost" if "outpost" in config else "http"],
             permissions=list(READ_TOOLS)
             + (list(WRITE_TOOLS) if writer else [])
+            + (
+                list(ADMIN_TOOLS)
+                if "rerun" in config and actor["role"] in {"admin", "chief"}
+                else []
+            )
             + (list(RECOVERY_TOOLS) if can_recover else []),
         )
     if method == "GET" or (
@@ -208,6 +218,8 @@ def manage(database, config, actor, method, path, query, body, headers):
     ):
         with transaction(database) as db:
             _, state = snapshot(db)
+            if method == "GET" and path == "/health":
+                return runtime.health(db, state, config, actor, allowed)
             if method == "GET" and path.split("/")[1] in {
                 "events",
                 "deliveries",
@@ -219,6 +231,47 @@ def manage(database, config, actor, method, path, query, body, headers):
             return simulate(state, config, actor, body)
         return registry.handle(state, config, actor, method, path, query, body, None)
 
+    args = (
+        database,
+        config,
+        actor,
+        method,
+        path,
+        query,
+        body,
+        headers,
+        writer,
+        can_recover,
+    )
+    if "rerun" in config and path.startswith("/agents"):
+        with _lifecycle:
+            try:
+                return _mutate(*args)
+            except runtime.NeedRoster:
+                try:
+                    roster = rerun.agents(config)
+                except Error as exc:
+                    with transaction(database, True) as db:
+                        audit(db, actor, f"{method} {path}", exc.code)
+                    raise
+                return _mutate(*args, roster=roster)
+    return _mutate(*args)
+
+
+def _mutate(
+    database,
+    config,
+    actor,
+    method,
+    path,
+    query,
+    body,
+    headers,
+    writer,
+    can_recover,
+    roster=None,
+):
+    pending = None
     action = f"{method} {path}"
     with transaction(database, True) as db:
         db.execute("SAVEPOINT mutation")
@@ -267,10 +320,23 @@ def manage(database, config, actor, method, path, query, body, headers):
                     )
             else:
                 args = state, config, actor, method, path, query, body, revision
-                result = controls.handle(db, *args)
+                if method == "POST" and path == "/agents/reconcile":
+                    result = runtime.reconcile(
+                        state, config, actor, body, revision, query, roster
+                    )
+                else:
+                    result = controls.handle(db, *args)
                 if result is None:
                     result = registry.handle(*args)
                 result["dry_run"] = query.get("dry_run") == "true"
+                if (
+                    "rerun" in config
+                    and method == "POST"
+                    and re.fullmatch(r"/agents/[^/]+/(pause|resume)", path)
+                ):
+                    pending = runtime.stage(state, config, actor, path, result, roster)
+                    if result["dry_run"]:
+                        pending = None
                 validate("Mutation", result)
                 if result["dry_run"]:
                     db.execute("ROLLBACK TO mutation")
@@ -296,9 +362,13 @@ def manage(database, config, actor, method, path, query, body, headers):
                 result["resource_id"],
                 result["revision"],
             )
-            return result
+            if not pending:
+                return result
         except Error as exc:
             db.execute("ROLLBACK TO mutation")
             audit(db, actor, action, exc.code)
             error = exc
+            pending = None
+    if pending:
+        return runtime.finish(database, config, actor, key, result, *pending)
     raise error
