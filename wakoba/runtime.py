@@ -53,10 +53,20 @@ def reconcile(state, config, actor, body, revision, query, roster):
         raise NeedRoster
     count = 0
     warnings = []
+    pending = state.get("pending_runtime", {})
     for key, agent in state["agents"].items():
-        if agent["state"] == "retired":
-            continue
         remote = roster.get(agent["external_id"])
+        # Retirement freezes the identity. A prior PATCH may still need confirmation.
+        confirmed = (
+            key in pending and remote is not None and remote["enabled"] is pending[key]
+        )
+        if confirmed:
+            del pending[key]
+        elif key in pending:
+            warnings.append(f"{key}: runtime update unconfirmed")
+        if agent["state"] == "retired":
+            count += int(confirmed)
+            continue
         updated = dict(agent, availability="unknown")
         if remote:
             updated.update(
@@ -65,15 +75,9 @@ def reconcile(state, config, actor, body, revision, query, roster):
             )
         if updated["availability"] == "unknown":
             warnings.append(f"{key}: runtime unknown")
-        pending = state.get("pending_runtime", {})
-        if key in pending:
-            if remote and remote["enabled"] is pending[key]:
-                del pending[key]
-                # An interrupted resume requires a new explicit resume.
-                if updated == agent:
-                    count += 1
-            else:
-                warnings.append(f"{key}: runtime update unconfirmed")
+        # An interrupted resume requires a new explicit resume.
+        if confirmed and updated == agent:
+            count += 1
         if updated != agent:
             updated["revision"] += 1
             validate("agent", updated)

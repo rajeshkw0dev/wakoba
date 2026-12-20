@@ -691,3 +691,26 @@ def test_lost_rerun_receipt_never_wakes_replacement(
     assert d["state"] == "dead_lettered" and d["execution_id"] is None
     assert d["reason"] == "start_unconfirmed" and d["agent_id"] == ids["ash"]
     assert receiver.starts == ["ash"]
+
+
+@pytest.mark.parametrize("setup", ["rerun"], indirect=True)
+def test_retirement_preserves_partial_pause_until_confirmed(
+    setup, receiver, monkeypatch
+):
+    client, ids, _ = setup
+    rows, disabled, patches = engine_fixture(receiver, monkeypatch)
+    assert action(client, "reconcile", 1, "sync").is_success
+    receiver.fail = True
+    assert action(client, ids["ash"] + "/pause", 2, "pause").json()["warnings"]
+    assert action(client, ids["ash"] + "/retire", 3, "retire").is_success
+    assert action(client, "reconcile", 2, "still-pending").json()["warnings"]
+    assert client.get(API + "/health").json()["status"] == "degraded"
+
+    disabled.add("ash")
+    rows["ash"]["name"] = "Changed after retirement"
+    result = action(client, "reconcile", 3, "confirmed").json()
+    assert result["affected"] == 1 and not result["warnings"]
+    assert client.get(API + "/health").json()["status"] == "healthy"
+    ash = client.get(API + "/agents/" + ids["ash"]).json()
+    assert ash["state"] == "retired" and ash["name"] == "ash"
+    assert patches == [{"enabled": False}]
