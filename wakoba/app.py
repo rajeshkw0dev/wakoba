@@ -1,0 +1,191 @@
+"""Local single-workspace ASGI service. Only the hooks are intended for ingress."""
+
+import hmac
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from .common import Error, uid, validate
+from .dispatch import admit, dispatch
+from .management import manage
+from .routing import ingest
+from .store import initialize, snapshot, transaction
+
+
+def check_config(config):
+    target = urlsplit(config["receiver"])
+    if (
+        target.scheme != "http"
+        or target.hostname not in {"127.0.0.1", "::1"}
+        or target.username
+        or target.fragment
+        or target.query
+    ):
+        raise ValueError("Only fixed loopback receiver URLs are supported")
+    validate("Id", config["destination_id"])
+    secrets = [config["receiver_token"]]
+    principals = set()
+    for actor in config["actors"]:
+        validate("Id", actor["id"])
+        if actor["id"] in principals or actor["role"] not in {
+            "admin",
+            "operator",
+            "chief",
+            "lead",
+            "agent",
+        }:
+            raise ValueError("Invalid principal")
+        if (
+            not isinstance(actor["sources"], list)
+            or set(actor["sources"]) - config["sources"].keys()
+        ):
+            raise ValueError("Invalid source scope")
+        if actor["role"] == "lead" and not isinstance(actor.get("groups"), list):
+            raise ValueError("Missing team scope")
+        if actor["role"] == "agent":
+            validate("Id", actor.get("agent_id"))
+        principals.add(actor["id"])
+        secrets.append(actor["token"])
+    for sid, source in config["sources"].items():
+        validate("Id", sid)
+        validate("Id", source["group"])
+        secrets.append(source["secret"])
+        if source["provider"] == "github":
+            validate("RepositoryScope", source["repositories"])
+            if (
+                not isinstance(source["senders"], list)
+                or not source["senders"]
+                or not all(
+                    isinstance(i, str) and i.isdigit() for i in source["senders"]
+                )
+                or not source["token"]
+            ):
+                raise ValueError("Missing GitHub trust configuration")
+        elif source["provider"] != "generic" or not source.get("origin"):
+            raise ValueError("Invalid source")
+    if any(source.get("token") in secrets for source in config["sources"].values()):
+        raise ValueError("GitHub credentials must be independent")
+    if not all(isinstance(v, str) and v.strip() for v in secrets) or len(
+        set(secrets)
+    ) != len(secrets):
+        raise ValueError("Provide separate nonempty credentials")
+
+
+async def read_body(request):
+    buf = bytearray()
+    async for part in request.stream():
+        if len(buf) + len(part) > 1024 * 1024:
+            raise Error(413, "payload_too_large")
+        buf.extend(part)
+    return bytes(buf)
+
+
+def create_app(config, database):
+    check_config(config)
+    initialize(database)
+    # Fail closed if an administrator withdraws an identity proof between starts.
+    with transaction(database, True) as db:
+        _, state = snapshot(db)
+        changed = False
+        for agent in state["agents"].values():
+            proofs = config["identities"].get(agent["external_id"], [])
+            revoked = [
+                i
+                for i in agent["identities"]
+                if i["verified"]
+                and not any(all(p.get(k) == v for k, v in i.items()) for p in proofs)
+            ]
+            if revoked:
+                for identity in revoked:
+                    identity["verified"] = False
+                agent["revision"] += 1
+                changed = True
+        if changed:
+            db.execute(
+                "UPDATE registry SET version=version+1,data=?", (json.dumps(state),)
+            )
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @app.exception_handler(Error)
+    async def failure(request, exc):
+        return JSONResponse(
+            dict(
+                code=exc.code,
+                message=exc.code.replace("_", " "),
+                retryable=exc.status == 503,
+                request_id=uid("req"),
+            ),
+            status_code=exc.status,
+        )
+
+    @app.post("/hooks/{provider}/{source_id}")
+    async def hook(
+        provider: str, source_id: str, request: Request, tasks: BackgroundTasks
+    ):
+        source = config["sources"].get(source_id)
+        if not source:
+            raise Error(404, "not_found")
+        event = ingest(provider, source, request.headers, await read_body(request))
+        eid, duplicate = await run_in_threadpool(admit, database, source_id, event)
+        if not duplicate:
+            tasks.add_task(dispatch, database, config, eid)
+        return JSONResponse(
+            dict(receipt_id=eid, duplicate=duplicate),
+            status_code=200 if duplicate else 202,
+        )
+
+    @app.api_route("/api/v1/{path:path}", methods=["GET", "POST", "DELETE", "PATCH"])
+    async def management(path: str, request: Request):
+        auth = request.headers.get("authorization", "").encode()
+        actor = next(
+            (
+                {k: v for k, v in item.items() if k != "token"}
+                for item in config["actors"]
+                if hmac.compare_digest(auth, ("Bearer " + item["token"]).encode())
+            ),
+            None,
+        )
+        if not actor:
+            raise Error(401, "unauthorized")
+        raw = await read_body(request)
+        try:
+            body = json.loads(raw) if raw else {}
+            json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise Error(400, "invalid_json") from None
+        try:
+            return await run_in_threadpool(
+                manage,
+                database,
+                config,
+                actor,
+                request.method,
+                "/" + path,
+                dict(request.query_params),
+                body,
+                request.headers,
+            )
+        except httpx.HTTPError:
+            raise Error(503, "provider_unavailable") from None
+
+    return app
+
+
+def factory():
+    cfg = json.loads(Path(os.environ["WAKOBA_CONFIG"]).read_text())
+    for actor in cfg["actors"]:
+        actor["token"] = os.environ[actor.pop("token_env")]
+    for source in cfg["sources"].values():
+        source["secret"] = os.environ[source.pop("secret_env")]
+        if source["provider"] == "github":
+            source["token"] = os.environ[source.pop("token_env")]
+    cfg["receiver_token"] = os.environ[cfg.pop("receiver_token_env")]
+    return create_app(cfg, os.environ.get("WAKOBA_DB", "wakoba.db"))

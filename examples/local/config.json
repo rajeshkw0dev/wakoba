@@ -1,0 +1,13 @@
+{
+  "destination_id": "dst_runtime",
+  "receiver": "http://127.0.0.1:8899/wake",
+  "receiver_token_env": "WAKOBA_RECEIVER_TOKEN",
+  "actors": [
+    {"id":"local-admin","role":"admin","token_env":"WAKOBA_TOKEN","sources":["local"]}
+  ],
+  "sources": {
+    "local": {"provider":"generic","origin":"urn:demo","group":"engineering","secret_env":"WAKOBA_INPUT_TOKEN"}
+  },
+  "identities": {},
+  "leads": {"engineering":"runtime_ash"}
+}

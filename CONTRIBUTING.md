@@ -1,6 +1,6 @@
 # Contributing to Wakoba
 
-The first milestone is agreement on the interfaces. Propose a scenario, contract correction or architecture decision before adding runtime code.
+Start with the [local guide](docs/local.md). Run `uv sync --locked --python 3.12`, then `uv run --locked pytest -q`, `uv run --locked ruff check .` and `uv run --locked ruff format --check .`. Use synthetic events and isolated receivers.
 
 1. Describe the incoming event, the verified facts and the expected recipient. Include a case where no agent should wake.
 2. Identify the contract fields and acceptance scenarios affected. Describe any change to existing clients or permissions.
