@@ -1,0 +1,10 @@
+{
+  "decision": "reroute",
+  "reason": "owner_paused",
+  "agent_ids": [
+    "agt_lead"
+  ],
+  "subscription_ids": [
+    "sub_ci"
+  ]
+}

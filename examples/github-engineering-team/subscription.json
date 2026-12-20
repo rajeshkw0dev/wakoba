@@ -1,0 +1,26 @@
+{
+  "name": "Current engineering CI",
+  "source_id": "src_github",
+  "enabled": true,
+  "events": [
+    "github.ci.completed"
+  ],
+  "repositories": [
+    "example/widgets"
+  ],
+  "recipient": {
+    "resolve": "pull_request_owner"
+  },
+  "conditions": {
+    "latest_head_only": true,
+    "latest_attempt_only": true,
+    "pull_request_open": true,
+    "exclude_workflows": [
+      "notify"
+    ]
+  },
+  "delivery": {
+    "fallback": "team_lead",
+    "acknowledgement": "execution_started"
+  }
+}

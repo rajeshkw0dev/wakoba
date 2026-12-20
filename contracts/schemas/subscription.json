@@ -1,0 +1,317 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Wakoba subscription",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "name": {
+      "$ref": "#/$defs/name"
+    },
+    "enabled": {
+      "$ref": "#/$defs/enabled"
+    },
+    "source_id": {
+      "$ref": "#/$defs/source_id"
+    },
+    "events": {
+      "$ref": "#/$defs/events"
+    },
+    "repositories": {
+      "$ref": "#/$defs/repositories"
+    },
+    "recipient": {
+      "$ref": "#/$defs/recipient"
+    },
+    "conditions": {
+      "$ref": "#/$defs/conditions"
+    },
+    "delivery": {
+      "$ref": "#/$defs/delivery"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "enabled",
+    "source_id",
+    "events",
+    "repositories",
+    "recipient",
+    "conditions",
+    "delivery",
+    "revision"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 240
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "repositories": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 240
+      },
+      "minItems": 0,
+      "uniqueItems": true
+    },
+    "recipient": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "resolve": {
+              "const": "agent"
+            },
+            "agent_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+            }
+          },
+          "required": [
+            "resolve",
+            "agent_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "resolve": {
+              "const": "group"
+            },
+            "group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+            }
+          },
+          "required": [
+            "resolve",
+            "group"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "resolve": {
+              "type": "string",
+              "enum": [
+                "team_lead",
+                "pull_request_owner",
+                "issue_assignee",
+                "mentioned_agents",
+                "event_owner"
+              ]
+            }
+          },
+          "required": [
+            "resolve"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "conditions": {
+      "type": "object",
+      "properties": {
+        "latest_head_only": {
+          "type": "boolean"
+        },
+        "latest_attempt_only": {
+          "type": "boolean"
+        },
+        "pull_request_open": {
+          "type": "boolean"
+        },
+        "trusted_sender": {
+          "type": "boolean"
+        },
+        "current_comment": {
+          "type": "boolean"
+        },
+        "exclude_workflows": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "severity": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "fallback_exhausted": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "delivery": {
+      "type": "object",
+      "properties": {
+        "fallback": {
+          "type": "string",
+          "enum": [
+            "team_lead",
+            "none",
+            "agent"
+          ]
+        },
+        "fallback_agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "acknowledgement": {
+          "type": "string",
+          "enum": [
+            "http_accepted",
+            "destination_received",
+            "execution_started",
+            "execution_completed"
+          ]
+        }
+      },
+      "required": [
+        "fallback",
+        "acknowledgement"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "fallback": {
+            "const": "agent"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "fallback_agent_id"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "fallback_agent_id"
+          ]
+        }
+      }
+    },
+    "create": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "enabled": {
+          "$ref": "#/$defs/enabled"
+        },
+        "source_id": {
+          "$ref": "#/$defs/source_id"
+        },
+        "events": {
+          "$ref": "#/$defs/events"
+        },
+        "repositories": {
+          "$ref": "#/$defs/repositories"
+        },
+        "recipient": {
+          "$ref": "#/$defs/recipient"
+        },
+        "conditions": {
+          "$ref": "#/$defs/conditions"
+        },
+        "delivery": {
+          "$ref": "#/$defs/delivery"
+        }
+      },
+      "required": [
+        "name",
+        "source_id",
+        "events",
+        "recipient",
+        "delivery"
+      ],
+      "additionalProperties": false
+    },
+    "update": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "enabled": {
+          "$ref": "#/$defs/enabled"
+        },
+        "source_id": {
+          "$ref": "#/$defs/source_id"
+        },
+        "events": {
+          "$ref": "#/$defs/events"
+        },
+        "repositories": {
+          "$ref": "#/$defs/repositories"
+        },
+        "recipient": {
+          "$ref": "#/$defs/recipient"
+        },
+        "conditions": {
+          "$ref": "#/$defs/conditions"
+        },
+        "delivery": {
+          "$ref": "#/$defs/delivery"
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1
+    }
+  }
+}

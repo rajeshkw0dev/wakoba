@@ -1,0 +1,970 @@
+{
+  "tools": [
+    {
+      "name": "router_overview",
+      "description": "Get scoped counts and approved destinations. Page through destinations with the returned cursor.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "string", "enum": ["healthy", "degraded", "unavailable"]},
+          "active_agents": {"type": "integer", "minimum": 0},
+          "pending_deliveries": {"type": "integer", "minimum": 0},
+          "failed_deliveries": {"type": "integer", "minimum": 0},
+          "destinations": {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                    },
+                    "revision": {"type": "integer", "minimum": 1},
+                    "enabled": {"type": "boolean"}
+                  },
+                  "required": ["id", "revision", "enabled"],
+                  "additionalProperties": false
+                }
+              },
+              "next_cursor": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+            },
+            "required": ["items", "next_cursor"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["status", "active_agents", "pending_deliveries", "failed_deliveries", "destinations"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "list_agents",
+      "description": "Find eligible agents, groups, availability and revisions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+          "group": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "state": {"type": "string", "enum": ["enabled", "paused", "retired"]}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "name": {"type": "string", "minLength": 1, "maxLength": 240},
+                "state": {"type": "string", "enum": ["enabled", "paused", "retired"]},
+                "availability": {"type": "string", "enum": ["available", "busy", "offline", "unknown"]},
+                "groups": {
+                  "type": "array",
+                  "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                  "minItems": 0,
+                  "uniqueItems": true
+                },
+                "destination_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "fallback_agent_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                    },
+                    {"type": "null"}
+                  ]
+                },
+                "revision": {"type": "integer", "minimum": 1}
+              },
+              "required": ["id", "name", "state", "availability", "groups", "destination_id", "fallback_agent_id", "revision"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "list_event_types",
+      "description": "Discover event types, supported filters and resolvers for a source.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+          "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "type": {"type": "string", "minLength": 1},
+                "filters": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                "resolvers": {"type": "array", "items": {"type": "string", "minLength": 1}}
+              },
+              "required": ["source_id", "type", "filters", "resolvers"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "list_subscriptions",
+      "description": "Inspect routing rules and revisions by agent, source or event type.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+          "agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "event_type": {"type": "string", "minLength": 1, "maxLength": 240, "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "name": {"type": "string", "minLength": 1, "maxLength": 240},
+                "enabled": {"type": "boolean"},
+                "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "events": {
+                  "type": "array",
+                  "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                  "minItems": 1,
+                  "uniqueItems": true
+                },
+                "repositories": {
+                  "type": "array",
+                  "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                  "minItems": 0,
+                  "uniqueItems": true
+                },
+                "recipient": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "resolve": {"const": "agent"},
+                        "agent_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                        }
+                      },
+                      "required": ["resolve", "agent_id"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "resolve": {"const": "group"},
+                        "group": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                        }
+                      },
+                      "required": ["resolve", "group"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "resolve": {
+                          "type": "string",
+                          "enum": ["team_lead", "pull_request_owner", "issue_assignee", "mentioned_agents", "event_owner"]
+                        }
+                      },
+                      "required": ["resolve"],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "conditions": {
+                  "type": "object",
+                  "properties": {
+                    "latest_head_only": {"type": "boolean"},
+                    "latest_attempt_only": {"type": "boolean"},
+                    "pull_request_open": {"type": "boolean"},
+                    "trusted_sender": {"type": "boolean"},
+                    "current_comment": {"type": "boolean"},
+                    "exclude_workflows": {
+                      "type": "array",
+                      "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                      "minItems": 0,
+                      "uniqueItems": true
+                    },
+                    "severity": {
+                      "type": "array",
+                      "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                      "minItems": 1,
+                      "uniqueItems": true
+                    },
+                    "fallback_exhausted": {"type": "boolean"}
+                  },
+                  "required": [],
+                  "additionalProperties": false
+                },
+                "delivery": {
+                  "type": "object",
+                  "properties": {
+                    "fallback": {"type": "string", "enum": ["team_lead", "none", "agent"]},
+                    "fallback_agent_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                    },
+                    "acknowledgement": {
+                      "type": "string",
+                      "enum": ["http_accepted", "destination_received", "execution_started", "execution_completed"]
+                    }
+                  },
+                  "required": ["fallback", "acknowledgement"],
+                  "additionalProperties": false,
+                  "if": {"properties": {"fallback": {"const": "agent"}}},
+                  "then": {"required": ["fallback_agent_id"]},
+                  "else": {"not": {"required": ["fallback_agent_id"]}}
+                },
+                "revision": {"type": "integer", "minimum": 1}
+              },
+              "required": [
+                "id",
+                "name",
+                "enabled",
+                "source_id",
+                "events",
+                "repositories",
+                "recipient",
+                "conditions",
+                "delivery",
+                "revision"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "trace_event",
+      "description": "Trace a ledger event ID or search by repository and PR. Review all matches before acting.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "event_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "repository": {"type": "string", "minLength": 1, "maxLength": 240},
+          "pull_request": {"type": "integer", "minimum": 1},
+          "event_type": {"type": "string", "minLength": 1, "maxLength": 240, "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"},
+          "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "cursor": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25}
+        },
+        "required": [],
+        "additionalProperties": false,
+        "oneOf": [
+          {"required": ["event_id"], "maxProperties": 1},
+          {"required": ["repository", "pull_request"], "not": {"required": ["event_id"]}}
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "event_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "subscription_revisions": {"type": "object", "propertyNames": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, "additionalProperties": {"type": "integer", "minimum": 1}},
+                "source_event_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                "source": {"type": "string", "format": "uri", "minLength": 1},
+                "event_type": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240,
+                  "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"
+                },
+                "decision": {"type": "string", "enum": ["route", "reroute", "ignore", "unmatched", "blocked"]},
+                "reason": {"type": "string"},
+                "deliveries": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                      },
+                      "agent_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                      },
+                      "state": {
+                        "type": "string",
+                        "enum": [
+                          "queued",
+                          "sent",
+                          "accepted",
+                          "started",
+                          "completed",
+                          "failed",
+                          "cancelled",
+                          "superseded",
+                          "expired",
+                          "dead_lettered"
+                        ]
+                      },
+                      "attempts": {"type": "integer", "minimum": 0},
+                      "execution_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, {"type": "null"}]},
+                      "reason": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 240}, {"type": "null"}]},
+                      "revision": {"type": "integer", "minimum": 1}
+                    },
+                    "if": {"properties": {"state": {"enum": ["started", "completed"]}}},
+                    "then": {"properties": {"execution_id": {"type": "string"}, "attempts": {"minimum": 1}}},
+                    "required": ["id", "agent_id", "state", "attempts", "execution_id", "reason", "revision"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["event_id", "source_id", "subscription_revisions", "source_event_id", "source", "event_type", "decision", "reason", "deliveries"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "list_failed_deliveries",
+      "description": "List failed or dead-lettered deliveries within the caller’s scope. Inspect evidence before recovery.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+          "agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "state": {"type": "string", "enum": ["failed", "dead_lettered"], "default": "failed"},
+          "event_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "event_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "state": {
+                  "type": "string",
+                  "enum": ["failed", "dead_lettered"]
+                },
+                "attempts": {"type": "integer", "minimum": 0},
+                "execution_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, {"type": "null"}]},
+                "reason": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 240}, {"type": "null"}]},
+                "revision": {"type": "integer", "minimum": 1}
+              },
+              "required": ["id", "event_id", "agent_id", "state", "attempts", "execution_id", "reason", "revision"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "simulate_event",
+      "description": "Explain the routing decision for a synthetic event. Never dispatch, persist the event or contact a supplied URI.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "event": {
+            "type": "object",
+            "properties": {
+              "specversion": {"const": "1.0"},
+              "id": {"type": "string", "minLength": 1, "maxLength": 240},
+              "source": {"type": "string", "format": "uri", "minLength": 1},
+              "type": {"type": "string", "minLength": 1, "maxLength": 240, "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"},
+              "subject": {"type": "string", "minLength": 1, "maxLength": 240},
+              "time": {"type": "string", "format": "date-time"},
+              "datacontenttype": {"const": "application/json"},
+              "data": {"type": "object"}
+            },
+            "required": ["specversion", "id", "source", "type", "subject", "time", "datacontenttype", "data"],
+            "additionalProperties": false
+          },
+          "assume": {
+            "type": "object",
+            "properties": {
+              "agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              "state": {"type": "string", "enum": ["enabled", "paused", "retired"]}
+            },
+            "required": ["agent_id", "state"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["source_id", "event"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "decision": {"type": "string", "enum": ["route", "reroute", "ignore", "unmatched", "blocked"]},
+          "reason": {"type": "string"},
+          "agent_ids": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+          },
+          "subscription_ids": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+          }
+        },
+        "required": ["decision", "reason", "agent_ids", "subscription_ids"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "register_agent",
+      "description": "Register a runtime identity at an approved destination. Identity verification is server controlled.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "agent": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "maxLength": 240},
+              "groups": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "minItems": 0,
+                "uniqueItems": true
+              },
+              "destination_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              "external_id": {"type": "string", "minLength": 1, "maxLength": 240},
+              "fallback_agent_id": {
+                "anyOf": [
+                  {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                  {"type": "null"}
+                ]
+              },
+              "identities": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                    },
+                    "external_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "username": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "aliases": {
+                      "type": "array",
+                      "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                      "minItems": 0,
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": ["provider", "external_id"],
+                  "additionalProperties": false
+                },
+                "minItems": 0,
+                "uniqueItems": true
+              }
+            },
+            "required": ["name", "destination_id", "external_id"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["idempotency_key", "dry_run", "agent"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "update_agent",
+      "description": "Edit agent metadata or change routing eligibility. Pausing does not stop an active run.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "action": {"type": "string", "enum": ["edit", "pause", "resume", "retire"]},
+          "changes": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "maxLength": 240},
+              "groups": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "minItems": 0,
+                "uniqueItems": true
+              },
+              "fallback_agent_id": {
+                "anyOf": [
+                  {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                  {"type": "null"}
+                ]
+              },
+              "identities": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                    },
+                    "external_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "username": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "aliases": {
+                      "type": "array",
+                      "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                      "minItems": 0,
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": ["provider", "external_id"],
+                  "additionalProperties": false
+                },
+                "minItems": 0,
+                "uniqueItems": true
+              }
+            },
+            "required": [],
+            "additionalProperties": false,
+            "minProperties": 1
+          },
+          "reason": {"type": "string", "minLength": 1}
+        },
+        "required": ["idempotency_key", "dry_run", "expected_revision", "agent_id", "action"],
+        "additionalProperties": false,
+        "if": {"properties": {"action": {"const": "edit"}}},
+        "then": {"required": ["changes"], "not": {"required": ["reason"]}},
+        "else": {"required": ["reason"], "not": {"required": ["changes"]}}
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "set_subscription",
+      "description": "Create a rule or patch an existing rule by ID and revision. Set enabled to false to pause.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "subscription_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "subscription": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "maxLength": 240},
+              "enabled": {"type": "boolean"},
+              "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              "events": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "repositories": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                "minItems": 0,
+                "uniqueItems": true
+              },
+              "recipient": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "resolve": {"const": "agent"},
+                      "agent_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                      }
+                    },
+                    "required": ["resolve", "agent_id"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "resolve": {"const": "group"},
+                      "group": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                      }
+                    },
+                    "required": ["resolve", "group"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "resolve": {
+                        "type": "string",
+                        "enum": ["team_lead", "pull_request_owner", "issue_assignee", "mentioned_agents", "event_owner"]
+                      }
+                    },
+                    "required": ["resolve"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "conditions": {
+                "type": "object",
+                "properties": {
+                  "latest_head_only": {"type": "boolean"},
+                  "latest_attempt_only": {"type": "boolean"},
+                  "pull_request_open": {"type": "boolean"},
+                  "trusted_sender": {"type": "boolean"},
+                  "current_comment": {"type": "boolean"},
+                  "exclude_workflows": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "severity": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "minItems": 1,
+                    "uniqueItems": true
+                  },
+                  "fallback_exhausted": {"type": "boolean"}
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "delivery": {
+                "type": "object",
+                "properties": {
+                  "fallback": {"type": "string", "enum": ["team_lead", "none", "agent"]},
+                  "fallback_agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                  "acknowledgement": {
+                    "type": "string",
+                    "enum": ["http_accepted", "destination_received", "execution_started", "execution_completed"]
+                  }
+                },
+                "required": ["fallback", "acknowledgement"],
+                "additionalProperties": false,
+                "if": {"properties": {"fallback": {"const": "agent"}}},
+                "then": {"required": ["fallback_agent_id"]},
+                "else": {"not": {"required": ["fallback_agent_id"]}}
+              }
+            },
+            "required": [],
+            "additionalProperties": false,
+            "minProperties": 1
+          }
+        },
+        "required": ["idempotency_key", "dry_run", "subscription"],
+        "additionalProperties": false,
+        "if": {"required": ["subscription_id"]},
+        "then": {"required": ["expected_revision"]},
+        "else": {
+          "not": {"required": ["expected_revision"]},
+          "properties": {"subscription": {"required": ["name", "source_id", "events", "recipient", "delivery"]}}
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "remove_subscription",
+      "description": "Retire a subscription while preserving delivery evidence.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "subscription_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+        },
+        "required": ["idempotency_key", "dry_run", "expected_revision", "subscription_id"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "transfer_subscriptions",
+      "description": "Move selected subscriptions using the source agent revision. Omit subscription_ids for all eligible rules. Running work stays in place.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "from_agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "to_agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "include_unstarted_deliveries": {"type": "boolean"},
+          "subscription_ids": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "reason": {"type": "string", "minLength": 1}
+        },
+        "required": [
+          "idempotency_key",
+          "dry_run",
+          "expected_revision",
+          "from_agent_id",
+          "to_agent_id",
+          "include_unstarted_deliveries",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "reconcile_agents",
+      "description": "Compare the runtime with the registry for one approved destination. Use its revision from router_overview.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "destination_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+        },
+        "required": ["idempotency_key", "dry_run", "expected_revision", "destination_id"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true}
+    },
+    {
+      "name": "recover_delivery",
+      "description": "Revalidate source, owner and prior execution before retry, reroute or cancellation. Never force a second run.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+          "dry_run": {"type": "boolean"},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "delivery_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "action": {"type": "string", "enum": ["retry", "cancel", "reroute"]},
+          "agent_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "reason": {"type": "string", "minLength": 1}
+        },
+        "required": ["idempotency_key", "dry_run", "expected_revision", "delivery_id", "action", "reason"],
+        "additionalProperties": false,
+        "if": {"properties": {"action": {"const": "reroute"}}},
+        "then": {"required": ["agent_id"]},
+        "else": {"not": {"required": ["agent_id"]}}
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "dry_run": {"type": "boolean"},
+          "resource_id": {
+            "anyOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+              {"type": "null"}
+            ]
+          },
+          "revision": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+          "affected": {"type": "integer", "minimum": 0},
+          "conflicts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["dry_run", "resource_id", "revision", "affected", "conflicts", "warnings"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true}
+    }
+  ]
+}

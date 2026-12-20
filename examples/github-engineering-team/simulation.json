@@ -1,0 +1,25 @@
+{
+  "source_id": "src_github",
+  "event": {
+    "specversion": "1.0",
+    "id": "ci:900:2",
+    "source": "urn:github:example/widgets",
+    "type": "github.ci.completed",
+    "subject": "pull_request/42",
+    "time": "2026-01-21T08:31:00Z",
+    "datacontenttype": "application/json",
+    "data": {
+      "repository": "example/widgets",
+      "pull_request": 42,
+      "head_sha": "H2",
+      "workflow_id": 31,
+      "run_id": 900,
+      "attempt": 2,
+      "conclusion": "success"
+    }
+  },
+  "assume": {
+    "agent_id": "agt_maker",
+    "state": "paused"
+  }
+}

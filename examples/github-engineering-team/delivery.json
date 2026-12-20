@@ -1,0 +1,17 @@
+{
+  "id": "del_900",
+  "event_id": "evt_900",
+  "agent_id": "agt_lead",
+  "destination_id": "dst_runtime",
+  "state": "started",
+  "attempts": 1,
+  "revision": 3,
+  "execution_id": "run_3100",
+  "reason": "owner_paused",
+  "subscription_ids": [
+    "sub_ci"
+  ],
+  "receipt_id": "rcpt_900",
+  "created_at": "2026-01-21T08:31:01Z",
+  "updated_at": "2026-01-21T08:31:03Z"
+}

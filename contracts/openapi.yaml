@@ -1,0 +1,1106 @@
+openapi: 3.1.0
+info:
+  title: Wakoba
+  version: 0.1.0-draft
+  description: |
+    Proposed wire contract. No server is published. Only /hooks/* belongs on public ingress.
+    Use scoped bearer credentials over TLS on private management endpoints. Authorization
+    applies to every referenced object, list row and field, including previews and traces.
+    Require scope on the original and proposed bindings. Changes cannot grant the caller
+    greater authority. Use the ledger event_id from listEvents for event paths, never the
+    provider's source-local CloudEvents id. A null next_cursor ends a listing.
+
+    All management mutations require Idempotency-Key. On an identical retry, recheck
+    authorization before returning the stored response, even if the revision has since
+    changed. Bind keys to the workspace and principal. Compare the operation, path,
+    query, preconditions and body. Reusing a key with different inputs returns 409. Use a new key to
+    apply a preview. Never retry an ambiguous delivery by inventing a new event ID.
+
+    For existing resources, send the last observed revision as a quoted If-Match value.
+    Missing preconditions return 428, stale ones 412. Changes to an agent's subscription
+    bindings advance that agent's revision. Reconciliation checks the destination revision.
+    Each bulk operation checks all affected records atomically. Conflicts block the whole
+    change. A preview performs the same checks without dispatching or changing routing.
+    A successful mutation records a routing decision, never proof of external execution.
+
+    Invalid input returns 400 or 422, invalid credentials 401, forbidden scope 403,
+    unavailable resource 404, policy conflicts 409, rate limiting 429 and temporary
+    unavailability 503. Errors omit secrets and raw provider payloads.
+security:
+  - management: []
+paths:
+  /api/v1/agents:
+    get:
+      operationId: listAgents
+      summary: List visible agents
+      parameters:
+        - { $ref: '#/components/parameters/Group' }
+        - { $ref: '#/components/parameters/AgentState' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List visible agents
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/AgentPage' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: registerAgent
+      summary: Register an agent at an approved destination
+      description: >-
+        Provider identity verification requires independent binding evidence. Clients cannot assert verification.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/AgentCreate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getAgent
+      summary: Inspect an agent
+      responses:
+        '200':
+          description: Inspect an agent
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Agent' } }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateAgent
+      summary: Update agent settings and aliases
+      description: >-
+        Use lifecycle operations for state changes. Team lead mappings come from operator configuration.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/AgentUpdate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}/pause:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: pauseAgent
+      summary: Suspend new routing immediately
+      description: >-
+        Controls routing only. Existing executions are never restarted, cancelled or reassigned.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reason' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}/resume:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: resumeAgent
+      summary: Revalidate eligible outstanding work before resuming
+      description: >-
+        Controls routing only. Existing executions are never restarted, cancelled or reassigned.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reason' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}/retire:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: retireAgent
+      summary: Permanently remove eligibility and retain history
+      description: >-
+        Controls routing only. Existing executions are never restarted, cancelled or reassigned.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reason' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}/transfer:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: transferAgent
+      summary: Move eligible work and fixed subscriptions to a successor
+      description: >-
+        Transfers all fixed subscriptions for this agent. Identities, permissions and existing executions stay with the original agent.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/AgentTransfer' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}/subscriptions:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: listAgentSubscriptions
+      summary: List subscriptions for an agent
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List subscriptions for an agent
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/SubscriptionPage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/{id}/deliveries:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: listAgentDeliveries
+      summary: List deliveries for an agent
+      parameters:
+        - { $ref: '#/components/parameters/DeliveryState' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List deliveries for an agent
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/DeliveryPage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/agents/reconcile:
+    post:
+      operationId: reconcileAgents
+      summary: Reconcile runtime identities and availability
+      description: >-
+        If-Match selects the destination revision. Do not delete agents on an incomplete snapshot.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reconcile' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/sources:
+    get:
+      operationId: listSources
+      summary: List registered sources
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List registered sources
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/SourcePage' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createSource
+      summary: Register a managed source
+      description: >-
+        Infrastructure administrator only. References resolve through operator configuration.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SourceCreate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/sources/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getSource
+      summary: Inspect a source
+      responses:
+        '200':
+          description: Inspect a source
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Source' } }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateSource
+      summary: Update a managed source
+      description: >-
+        Infrastructure administrator only.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SourceUpdate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/destinations:
+    get:
+      operationId: listDestinations
+      summary: List registered destinations
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List registered destinations
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/DestinationPage' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createDestination
+      summary: Register a managed destination
+      description: >-
+        Infrastructure administrator only. References resolve through operator configuration.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/DestinationCreate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/destinations/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getDestination
+      summary: Inspect a destination
+      responses:
+        '200':
+          description: Inspect a destination
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Destination' } }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateDestination
+      summary: Update a managed destination
+      description: >-
+        Infrastructure administrator only.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/DestinationUpdate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/sources/{id}/events:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: listSourceEvents
+      summary: List events from a source
+      parameters:
+        - { $ref: '#/components/parameters/EventType' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List events from a source
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/EventRecordPage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/destinations/{id}/test:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: testDestination
+      summary: Check an approved destination without waking agents
+      description: >-
+        A dry run checks configuration only. The live probe must have no model side effects.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reason' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/event-types:
+    get:
+      operationId: listEventTypes
+      summary: Discover event types and supported routing filters
+      parameters:
+        - { $ref: '#/components/parameters/SourceId' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: Discover event types and supported routing filters
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/EventTypePage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/subscriptions:
+    get:
+      operationId: listSubscriptions
+      summary: List routing subscriptions
+      parameters:
+        - { $ref: '#/components/parameters/AgentId' }
+        - { $ref: '#/components/parameters/SourceId' }
+        - { $ref: '#/components/parameters/EventType' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: List routing subscriptions
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/SubscriptionPage' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createSubscription
+      summary: Register a routing rule
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SubscriptionCreate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/subscriptions/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getSubscription
+      summary: Inspect a subscription
+      responses:
+        '200':
+          description: Inspect a subscription
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Subscription' } }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateSubscription
+      summary: Change a rule or suspend it with enabled set to false
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SubscriptionUpdate' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: removeSubscription
+      summary: Retire a rule and preserve its audit history
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/subscriptions/validate:
+    post:
+      operationId: validateSubscription
+      summary: Check rule semantics without saving
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SubscriptionCreate' } }
+      responses:
+        '200':
+          description: Check rule semantics without saving
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Validation' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/subscriptions/simulate:
+    post:
+      operationId: simulateEvent
+      summary: Predict routing without delivery or persistence
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SimulationInput' } }
+      responses:
+        '200':
+          description: Predict routing without delivery or persistence
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Simulation' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/subscriptions/transfer:
+    post:
+      operationId: transferSubscriptions
+      summary: Transfer fixed subscriptions to another agent
+      description: >-
+        If-Match selects the source agent revision. Omitting subscription_ids means all fixed subscriptions. Unstarted work requires fresh ownership and confirmed absence of execution.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/SubscriptionTransfer' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/events:
+    get:
+      operationId: listEvents
+      summary: Search normalized events
+      parameters:
+        - { $ref: '#/components/parameters/SourceId' }
+        - { $ref: '#/components/parameters/EventType' }
+        - { $ref: '#/components/parameters/Repository' }
+        - { $ref: '#/components/parameters/PullRequest' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: Search normalized events
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/EventRecordPage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/events/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getEvent
+      summary: Read an event by opaque ledger ID
+      responses:
+        '200':
+          description: Read an event by opaque ledger ID
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Event' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/events/{id}/trace:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: traceEvent
+      summary: Trace the routing decision and delivery attempts
+      responses:
+        '200':
+          description: Trace the routing decision and delivery attempts
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Trace' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/deliveries:
+    get:
+      operationId: listDeliveries
+      summary: Inspect delivery history and failures
+      parameters:
+        - { $ref: '#/components/parameters/AgentId' }
+        - { $ref: '#/components/parameters/EventId' }
+        - { $ref: '#/components/parameters/DeliveryState' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: Inspect delivery history and failures
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/DeliveryPage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/deliveries/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getDelivery
+      summary: Read delivery evidence
+      responses:
+        '200':
+          description: Read delivery evidence
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Delivery' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/deliveries/{id}/retry:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: retryDelivery
+      summary: Retry a current delivery after receipt reconciliation
+      description: >-
+        Reject if an execution started or its absence is uncertain. Revalidate source, ownership and eligibility before sending.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reason' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/deliveries/{id}/cancel:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: cancelDelivery
+      summary: Cancel an unstarted delivery
+      description: >-
+        Reject if an execution started or its absence is uncertain. Revalidate source, ownership and eligibility before sending.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reason' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/deliveries/{id}/reroute:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: rerouteDelivery
+      summary: Route eligible work to another agent
+      description: >-
+        Reject if an execution started or its absence is uncertain. Revalidate source, ownership and eligibility before sending.
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DryRun' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/Reroute' } }
+      responses:
+        '200': { $ref: '#/components/responses/Mutation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/executions/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getExecution
+      summary: Read runtime execution evidence
+      responses:
+        '200':
+          description: Read runtime execution evidence
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Execution' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      summary: Report health and scoped delivery counts
+      responses:
+        '200':
+          description: Report health and scoped delivery counts
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Health' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/ready:
+    get:
+      operationId: getReadiness
+      summary: Report readiness to accept events
+      description: >-
+        Return 503 when durable acceptance is unavailable.
+      responses:
+        '200':
+          description: Report readiness to accept events
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Readiness' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/metrics:
+    get:
+      operationId: getMetrics
+      summary: Export operational metrics
+      responses:
+        '200':
+          description: Aggregate Prometheus metrics without identifying labels
+          content:
+            text/plain: { schema: { type: string } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/audit:
+    get:
+      operationId: listAudit
+      summary: Read scoped administrative history
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Cursor' }
+      responses:
+        '200':
+          description: Read scoped administrative history
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/AuditPage' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/capabilities:
+    get:
+      operationId: getCapabilities
+      summary: Discover supported adapters and current permissions
+      responses:
+        '200':
+          description: Discover supported adapters and current permissions
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Capabilities' } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/version:
+    get:
+      operationId: getVersion
+      summary: Read API and service versions
+      responses:
+        '200':
+          description: Read API and service versions
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Version' } }
+        default: { $ref: '#/components/responses/Error' }
+  /hooks/github/{source_id}:
+    post:
+      operationId: ingestGitHub
+      summary: Accept GitHub events after authentication
+      description: >-
+        Validate source binding and payload before admission. Persist before returning 202. Suppressed redeliveries return the prior receipt without waking an agent.
+      security: [{ githubSignature: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/HookSourceId' }
+        - { $ref: '#/components/parameters/GitHubDelivery' }
+        - { $ref: '#/components/parameters/GitHubEvent' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/ProviderPayload' } }
+      responses:
+        '202': { $ref: '#/components/responses/Ingest' }
+        '200': { $ref: '#/components/responses/Duplicate' }
+        default: { $ref: '#/components/responses/Error' }
+  /hooks/grafana/{source_id}:
+    post:
+      operationId: ingestGrafana
+      summary: Accept Grafana events after authentication
+      description: >-
+        Validate source binding and payload before admission. Persist before returning 202. Suppressed redeliveries return the prior receipt without waking an agent.
+      security: [{ sourceToken: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/HookSourceId' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/ProviderPayload' } }
+      responses:
+        '202': { $ref: '#/components/responses/Ingest' }
+        '200': { $ref: '#/components/responses/Duplicate' }
+        default: { $ref: '#/components/responses/Error' }
+  /hooks/generic/{source_id}:
+    post:
+      operationId: ingestGeneric
+      summary: Accept generic events after authentication
+      description: >-
+        Require a generic source and its own credential. Bind the envelope source to
+        that configured origin. Generic senders cannot emit privileged event types.
+        Persist before returning 202. Return the original receipt on duplicate delivery.
+      security: [{ sourceToken: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/HookSourceId' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/GenericEvent' } }
+      responses:
+        '202': { $ref: '#/components/responses/Ingest' }
+        '200': { $ref: '#/components/responses/Duplicate' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    management:
+      type: http
+      scheme: bearer
+      description: Private scoped principal. Roles are admin, chief, lead, operator and agent.
+    githubSignature:
+      type: apiKey
+      in: header
+      name: X-Hub-Signature-256
+      description: GitHub HMAC-SHA256 signature over the original request bytes, bound to the configured source.
+    sourceToken:
+      type: http
+      scheme: bearer
+      description: Source-specific ingestion credential. Management tokens are never accepted here.
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/Id' } }
+    HookSourceId: { name: source_id, in: path, required: true, schema: { $ref: '#/components/schemas/Id' } }
+    GitHubDelivery: { name: X-GitHub-Delivery, in: header, required: true, schema: { type: string, minLength: 1 } }
+    GitHubEvent: { name: X-GitHub-Event, in: header, required: true, schema: { type: string, minLength: 1 } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+    Cursor: { name: cursor, in: query, schema: { type: string, minLength: 1 } }
+    Group: { name: group, in: query, schema: { type: string } }
+    AgentState: { name: state, in: query, schema: { $ref: './schemas/agent.json#/properties/state' } }
+    DeliveryState: { name: state, in: query, schema: { $ref: './schemas/delivery.json#/properties/state' } }
+    AgentId: { name: agent_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+    SourceId: { name: source_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+    EventId: { name: event_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+    EventType: { name: event_type, in: query, schema: { type: string, minLength: 1 } }
+    Repository: { name: repository, in: query, schema: { type: string, example: example/backend } }
+    PullRequest: { name: pull_request, in: query, schema: { type: integer, minimum: 1 } }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 200 }
+    DryRun: { name: dry_run, in: query, schema: { type: boolean, default: false } }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: { type: string, pattern: '^"[1-9][0-9]*"$' }
+      example: '"4"'
+  responses:
+    Mutation:
+      description: Scoped mutation result or preview. A null revision means no resulting resource revision.
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/Mutation' } }
+    Ingest:
+      description: Source event durably accepted for evaluation. No execution implied.
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/IngestReceipt' } }
+    Duplicate:
+      description: Prior receipt for the same source event.
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/IngestReceipt' } }
+    Error:
+      description: Rejected request or an operation whose outcome requires reconciliation.
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/Error' } }
+  schemas:
+    Agent: { $ref: './schemas/agent.json' }
+    AgentCreate: { $ref: './schemas/agent.json#/$defs/create' }
+    AgentUpdate: { $ref: './schemas/agent.json#/$defs/update' }
+    Subscription: { $ref: './schemas/subscription.json' }
+    SubscriptionCreate: { $ref: './schemas/subscription.json#/$defs/create' }
+    SubscriptionUpdate: { $ref: './schemas/subscription.json#/$defs/update' }
+    Event: { $ref: './schemas/event.json' }
+    Delivery: { $ref: './schemas/delivery.json' }
+    Id: { $ref: './schemas/agent.json#/properties/id' }
+    Revision: { type: integer, minimum: 1 }
+    Strings: { type: array, items: { type: string, minLength: 1 } }
+    Mutation:
+      type: object
+      required: [dry_run, resource_id, revision, affected, conflicts, warnings]
+      properties:
+        dry_run: { type: boolean }
+        resource_id: { anyOf: [{ $ref: '#/components/schemas/Id' }, { type: 'null' }], description: Null for an unallocated preview. }
+        revision: { type: [integer, "null"], minimum: 1 }
+        affected: { type: integer, minimum: 0 }
+        conflicts: { $ref: '#/components/schemas/Strings' }
+        warnings: { $ref: '#/components/schemas/Strings' }
+    Error:
+      type: object
+      required: [code, message, retryable, request_id]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        retryable: { type: boolean }
+        request_id: { $ref: '#/components/schemas/Id' }
+    Reason:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1 }
+    Reroute:
+      type: object
+      additionalProperties: false
+      required: [agent_id, reason]
+      properties:
+        agent_id: { $ref: '#/components/schemas/Id' }
+        reason: { type: string, minLength: 1 }
+    AgentTransfer:
+      type: object
+      additionalProperties: false
+      required: [to_agent_id, include_unstarted_deliveries, reason]
+      properties:
+        to_agent_id: { $ref: '#/components/schemas/Id' }
+        include_unstarted_deliveries: { type: boolean }
+        reason: { type: string, minLength: 1 }
+    SubscriptionTransfer:
+      type: object
+      additionalProperties: false
+      required: [from_agent_id, to_agent_id, include_unstarted_deliveries, reason]
+      properties:
+        from_agent_id: { $ref: '#/components/schemas/Id' }
+        to_agent_id: { $ref: '#/components/schemas/Id' }
+        include_unstarted_deliveries: { type: boolean }
+        subscription_ids: { type: array, minItems: 1, uniqueItems: true, items: { $ref: '#/components/schemas/Id' } }
+        reason: { type: string, minLength: 1 }
+    Reconcile:
+      type: object
+      additionalProperties: false
+      required: [destination_id]
+      properties:
+        destination_id: { $ref: '#/components/schemas/Id' }
+    Validation:
+      type: object
+      required: [valid, errors, warnings]
+      properties:
+        valid: { type: boolean }
+        errors: { $ref: '#/components/schemas/Strings' }
+        warnings: { $ref: '#/components/schemas/Strings' }
+    GenericEvent:
+      allOf:
+        - { $ref: '#/components/schemas/Event' }
+        - type: object
+          properties:
+            type: { const: generic.event }
+    SimulationInput:
+      type: object
+      additionalProperties: false
+      description: Check source scope and origin before applying hypothetical state. Never fetch a supplied URI.
+      required: [source_id, event]
+      properties:
+        source_id: { $ref: '#/components/schemas/Id' }
+        event: { $ref: '#/components/schemas/Event' }
+        assume:
+          type: object
+          additionalProperties: false
+          required: [agent_id, state]
+          properties:
+            agent_id: { $ref: '#/components/schemas/Id' }
+            state: { $ref: './schemas/agent.json#/properties/state' }
+    Decision: { type: string, enum: [route, reroute, ignore, unmatched, blocked] }
+    Simulation:
+      type: object
+      required: [decision, reason, agent_ids, subscription_ids]
+      properties:
+        decision: { $ref: '#/components/schemas/Decision' }
+        reason: { type: string, minLength: 1 }
+        agent_ids: { type: array, items: { $ref: '#/components/schemas/Id' } }
+        subscription_ids: { type: array, items: { $ref: '#/components/schemas/Id' } }
+    Trace:
+      type: object
+      required: [event_id, source_id, event, decision, reason, subscription_revisions, deliveries]
+      properties:
+        event_id: { $ref: '#/components/schemas/Id' }
+        source_id: { $ref: '#/components/schemas/Id' }
+        subscription_revisions:
+          description: Matched rule IDs mapped to their revisions at decision time, empty if unmatched.
+          type: object
+          propertyNames: { $ref: '#/components/schemas/Id' }
+          additionalProperties: { $ref: '#/components/schemas/Revision' }
+        event: { $ref: '#/components/schemas/Event' }
+        decision: { $ref: '#/components/schemas/Decision' }
+        reason: { type: string, minLength: 1 }
+        deliveries: { type: array, items: { $ref: '#/components/schemas/Delivery' } }
+    EventRecord:
+      type: object
+      required: [event_id, event]
+      properties:
+        event_id: { $ref: '#/components/schemas/Id', description: Opaque Wakoba ledger ID used in paths. CloudEvents identity is the pair of source and id inside event. }
+        event: { $ref: '#/components/schemas/Event' }
+    EventType:
+      type: object
+      required: [source_id, type, filters, resolvers]
+      description: One entry per approved source and event type visible to the caller.
+      properties:
+        source_id: { $ref: '#/components/schemas/Id' }
+        type: { type: string }
+        filters: { $ref: '#/components/schemas/Strings' }
+        resolvers: { $ref: '#/components/schemas/Strings' }
+    ProviderPayload:
+      type: object
+      description: Provider-native JSON. The source adapter validates its event-specific schema.
+      minProperties: 1
+    IngestReceipt:
+      type: object
+      required: [receipt_id, duplicate]
+      properties:
+        receipt_id: { $ref: '#/components/schemas/Id' }
+        duplicate: { type: boolean }
+    Execution:
+      type: object
+      description: Created only on confirmed start. A reserved runtime ID alone does not create an execution.
+      if:
+        properties:
+          state: { const: started }
+      then:
+        properties:
+          finished_at: { type: 'null' }
+      else:
+        properties:
+          finished_at: { type: string, format: date-time }
+      required: [id, delivery_id, runtime_run_id, state, started_at, finished_at]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        delivery_id: { $ref: '#/components/schemas/Id' }
+        runtime_run_id: { $ref: '#/components/schemas/Id' }
+        state: { type: string, enum: [started, completed, failed, cancelled] }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+    Health:
+      type: object
+      required: [status, active_agents, pending_deliveries, failed_deliveries]
+      properties:
+        status: { type: string, enum: [healthy, degraded, unavailable] }
+        active_agents: { type: integer, minimum: 0 }
+        pending_deliveries: { type: integer, minimum: 0 }
+        failed_deliveries: { type: integer, minimum: 0 }
+    Readiness:
+      type: object
+      required: [ready]
+      properties:
+        ready: { const: true }
+    Audit:
+      type: object
+      required: [id, time, principal_id, action, outcome, resource_id]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        time: { type: string, format: date-time }
+        principal_id: { $ref: '#/components/schemas/Id' }
+        action: { type: string }
+        outcome: { type: string }
+        resource_id: { type: [string, "null"] }
+    Capabilities:
+      type: object
+      required: [sources, destinations, transports, permissions]
+      properties:
+        sources: { $ref: '#/components/schemas/Strings' }
+        destinations: { $ref: '#/components/schemas/Strings' }
+        transports: { $ref: '#/components/schemas/Strings' }
+        permissions: { $ref: '#/components/schemas/Strings' }
+    Version:
+      type: object
+      required: [api, service]
+      properties:
+        api: { type: string }
+        service: { type: string }
+    RepositoryScope:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items: { type: string, pattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' }
+    SourceCreate:
+      if:
+        properties:
+          type: { const: github }
+      then:
+        required: [repositories]
+      type: object
+      additionalProperties: false
+      required: [name, type, enabled, credential_ref]
+      properties:
+        name: { type: string, minLength: 1 }
+        type: { type: string, enum: [github, grafana, generic] }
+        enabled: { type: boolean }
+        credential_ref: { $ref: '#/components/schemas/Id' }
+        repositories: { $ref: '#/components/schemas/RepositoryScope' }
+    SourceUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1 }
+        enabled: { type: boolean }
+        credential_ref: { $ref: '#/components/schemas/Id' }
+        repositories: { $ref: '#/components/schemas/RepositoryScope' }
+    Source:
+      type: object
+      required: [id, revision, name, type, enabled]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        revision: { $ref: '#/components/schemas/Revision' }
+        name: { type: string }
+        type: { type: string }
+        enabled: { type: boolean }
+        repositories: { $ref: '#/components/schemas/RepositoryScope' }
+    DestinationCreate:
+      type: object
+      additionalProperties: false
+      required: [name, type, transport, endpoint_ref, enabled, acknowledgement]
+      properties:
+        name: { type: string, minLength: 1 }
+        type: { type: string, enum: [http, rerun, agent_relay] }
+        transport: { type: string, enum: [direct, outpost] }
+        endpoint_ref: { $ref: '#/components/schemas/Id' }
+        enabled: { type: boolean }
+        acknowledgement: { $ref: '#/components/schemas/Acknowledgement' }
+    DestinationUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1 }
+        transport: { type: string, enum: [direct, outpost] }
+        endpoint_ref: { $ref: '#/components/schemas/Id' }
+        enabled: { type: boolean }
+        acknowledgement: { $ref: '#/components/schemas/Acknowledgement' }
+    Destination:
+      type: object
+      required: [id, revision, name, type, transport, enabled, acknowledgement]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        revision: { $ref: '#/components/schemas/Revision' }
+        name: { type: string }
+        type: { type: string }
+        transport: { type: string }
+        enabled: { type: boolean }
+        acknowledgement: { $ref: '#/components/schemas/Acknowledgement' }
+    Acknowledgement:
+      type: string
+      enum: [http_accepted, destination_received, execution_started, execution_completed]
+    AgentPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Agent' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    SubscriptionPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Subscription' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    DeliveryPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Delivery' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    SourcePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Source' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    DestinationPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Destination' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    EventRecordPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/EventRecord' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    EventTypePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/EventType' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
+    AuditPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Audit' } }
+        next_cursor: { type: [string, "null"], minLength: 1 }
