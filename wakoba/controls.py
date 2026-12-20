@@ -154,7 +154,6 @@ def _recover(db, state, config, actor, parts, body, revision, query):
             and item["state"] == "dead_lettered"
             and job
             and job["mode"] == "uncertain"
-            and not item["execution_id"]
         ):
             raise Error(409, "unconfirmed_delivery")
     if action == "cancel":
@@ -169,7 +168,8 @@ def _recover(db, state, config, actor, parts, body, revision, query):
             raise Error(409, "same_agent")
         if target["state"] != "enabled" or target["availability"] != "available":
             raise Error(409, "target_unavailable")
-        result = recovery.replace(db, item, target["id"], "reroute")
+        reason = "operator_fallback" if actor["role"] == "operator" else "reroute"
+        result = recovery.replace(db, item, target["id"], reason)
     return registry._mutation(result, query)
 
 

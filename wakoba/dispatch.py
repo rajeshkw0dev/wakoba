@@ -258,7 +258,16 @@ def revalidate(db, job, state, config, d, decision, rules):
         d.update(state="superseded", reason="acknowledgement_changed")
         recovery.persist(db, d, "done", None)
         return False
-    if job["parent"] and d["reason"] in ("agent_unavailable", "attempts_exhausted"):
+    # Retry outcomes overwrite the child's reason. The superseded parent keeps
+    # the original handoff reason, so fallback authorization survives retries.
+    if job["parent"]:
+        parent = db.execute(
+            "SELECT data FROM deliveries WHERE id=?", (job["parent"],)
+        ).fetchone()
+        handoff = json.loads(parent["data"])["reason"] if parent else None
+    else:
+        handoff = None
+    if handoff in ("agent_unavailable", "attempts_exhausted", "operator_fallback"):
         for policy in policies:
             if policy["fallback"] == "team_lead":
                 valid = (

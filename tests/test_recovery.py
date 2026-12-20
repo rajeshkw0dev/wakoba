@@ -461,3 +461,74 @@ def test_accepted_work_cannot_fall_back_on_contradictory_lookup(lab):
     lab.tick()
     assert len(lab.sends) == 1 and not lab.starts
     assert lab.detail(did)["incident"]["reason"] == "conflicting_rejection"
+
+
+def test_retry_cannot_bypass_revoked_fallback(lab):
+    lab.mode = "fail_ash"
+    lab.patch(
+        dict(delivery=dict(fallback="team_lead", acknowledgement="execution_started"))
+    )
+    lab.submit()
+    lab.tick()
+    lab.mode = "reject"
+    lab.tick()
+    lab.api(
+        "/subscriptions/" + lab.sid,
+        dict(delivery=dict(fallback="none", acknowledgement="execution_started")),
+        2,
+        "PATCH",
+    )
+    lab.mode = "started"
+    lab.t += 60
+    lab.tick()
+    assert [s[2] for s in lab.sends] == ["ash", "sam"]
+    assert not lab.starts
+    assert lab.rows()[0]["reason"] == "fallback_changed"
+
+
+def test_late_completion_can_be_reconciled_without_resend(lab):
+    lab.patch(
+        dict(delivery=dict(fallback="none", acknowledgement="execution_completed"))
+    )
+    lab.submit()
+    lab.tick()
+    lab.t += 900
+    lab.tick()
+    (d,) = lab.rows()
+    assert d["reason"] == "completion_unconfirmed"
+    lab.receipts[d["id"]].update(state="completed", finished_at=now())
+    lab.api(
+        f"/deliveries/{d['id']}/retry",
+        dict(reason="inspect late result"),
+        d["revision"],
+    )
+    lab.tick()
+    (settled,) = lab.rows()
+    assert settled["state"] == "completed"
+    assert settled["execution_id"] == d["execution_id"]
+    assert len(lab.sends) == 1
+
+
+def test_operator_fallback_revoked_before_first_send(lab, monkeypatch):
+    lab.patch(
+        dict(delivery=dict(fallback="team_lead", acknowledgement="execution_started"))
+    )
+    did = queue(lab, monkeypatch)
+    manage(
+        lab.db,
+        lab.cfg,
+        dict(id="ops", role="operator", sources=["s"]),
+        "POST",
+        f"/deliveries/{did}/reroute",
+        {},
+        dict(agent_id=lab.ids["sam"], reason="handoff"),
+        {"if-match": '"1"', "idempotency-key": "reroute"},
+    )
+    lab.api(
+        "/subscriptions/" + lab.sid,
+        dict(delivery=dict(fallback="none", acknowledgement="execution_started")),
+        2,
+        "PATCH",
+    )
+    lab.tick()
+    assert not lab.sends and lab.rows()[0]["reason"] == "fallback_changed"

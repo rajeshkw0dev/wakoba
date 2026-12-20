@@ -225,7 +225,8 @@ def settle(db, config, job, d, evidence):
     observe(db, d, outcome)
     if outcome == "rejected":
         if (
-            job["transport"] == "outpost"
+            d["state"] == "dead_lettered"
+            or job["transport"] == "outpost"
             or db.execute(
                 "SELECT 1 FROM observations WHERE delivery=? AND outcome='accepted'",
                 (d["id"],),
