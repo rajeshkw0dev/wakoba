@@ -240,10 +240,12 @@ def rollback(database, source, kind, approval):
                     (json.dumps(decision), event["id"]),
                 )
                 restore.add(action)
-            for row in db.execute(
-                "SELECT d.data,j.mode FROM deliveries d JOIN jobs j ON j.id=d.id WHERE d.event_id=?",
+            deliveries = db.execute(
+                "SELECT d.data,j.mode,j.parent FROM deliveries d JOIN jobs j ON j.id=d.id WHERE d.event_id=?",
                 (event["id"],),
-            ):
+            ).fetchall()
+            replaced = {row["parent"] for row in deliveries}
+            for row in deliveries:
                 d = json.loads(row["data"])
                 if (
                     row["mode"] in {"ready", "rejected"}
@@ -254,7 +256,9 @@ def rollback(database, source, kind, approval):
                     d.update(state="cancelled", reason="rollback")
                     recovery.persist(db, d, "done", None)
                     restore.add(action)
-                elif d["state"] != "superseded":
+                elif d["id"] not in replaced:
+                    # A transfer inherits its child's disposition. A terminal
+                    # suppression must remain excluded from predecessor replay.
                     retain.add(action)
         report = dict(
             restore=sorted((restore | outstanding) - retain),

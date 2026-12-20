@@ -255,3 +255,40 @@ def test_existing_live_ledger_cannot_be_reclassified(lab):
     lab.submit()
     with pytest.raises(Error, match="fresh_ledger_required"):
         migration.enable(lab.db)
+
+
+def test_rollback_keeps_superseded_work_out_of_predecessor_replay(lab, monkeypatch):
+    approval = activate(lab)
+    eid, _ = dispatch.admit(lab.db, "s", event("sample"), lab.cfg)
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "process", lambda *_: None)
+        dispatch.dispatch(lab.db, lab.cfg, eid)
+    lab.patch({"enabled": False})
+    lab.tick()
+    assert lab.rows()[0]["state"] == "superseded" and not lab.sends
+    report = migration.rollback(lab.db, "s", "generic", approval)
+    assert report["restore"] == []
+    assert report["retain"] == [digest("sample")]
+
+
+def test_rollback_restores_unclaimed_transfer_once(lab, monkeypatch):
+    approval = activate(lab)
+    eid, _ = dispatch.admit(lab.db, "s", event("sample"), lab.cfg)
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "process", lambda *_: None)
+        dispatch.dispatch(lab.db, lab.cfg, eid)
+    lab.api(
+        "/subscriptions/transfer",
+        dict(
+            from_agent_id=lab.ids["ash"],
+            to_agent_id=lab.ids["bo"],
+            reason="move",
+            include_unstarted_deliveries=True,
+        ),
+        2,
+    )
+    report = migration.rollback(lab.db, "s", "generic", approval)
+    assert report["restore"] == [digest("sample")]
+    assert report["retain"] == []
+    lab.tick()
+    assert not lab.sends
