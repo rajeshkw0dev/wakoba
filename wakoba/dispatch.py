@@ -34,9 +34,11 @@ def admit(database, source_id, event):
         return eid, False
 
 
-def evaluate(state, config, source, event):
+def evaluate(state, config, source, event, *, recipient_rules=None):
     try:
-        result = routing.decide(state, config, source, event)
+        result = routing.decide(
+            state, config, source, event, recipient_rules=recipient_rules
+        )
         validate("Simulation", result)
         return result
     except (httpx.HTTPError, Error, ValueError, KeyError, TypeError):
@@ -54,11 +56,12 @@ def dispatch(database, config, eid):
         version, state = snapshot(db)
     source, event = row["source"], json.loads(row["event"])
     initial = evaluate(state, config, source, event)
+    recipient_rules = {}
     final = initial
     if initial["agent_ids"]:
         with transaction(database) as db:
             version, state = snapshot(db)
-        final = evaluate(state, config, source, event)
+        final = evaluate(state, config, source, event, recipient_rules=recipient_rules)
     pending = []
     with transaction(database, True) as db:
         if db.execute("SELECT decision FROM events WHERE id=?", (eid,)).fetchone()[0]:
@@ -95,7 +98,7 @@ def dispatch(database, config, eid):
                 revision=1,
                 execution_id=None,
                 receipt_id=None,
-                subscription_ids=final["subscription_ids"],
+                subscription_ids=sorted(recipient_rules[aid]),
                 reason=final["reason"],
                 created_at=now(),
                 updated_at=now(),

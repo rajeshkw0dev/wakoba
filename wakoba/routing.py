@@ -357,7 +357,7 @@ def _ineligible(agent):
     return None
 
 
-def decide(state, config, source_id, event):
+def decide(state, config, source_id, event, *, recipient_rules=None):
     """Repeat the same read-only checks at preview, admission and dispatch."""
     source = config["sources"][source_id]
     data = event["data"].copy()
@@ -450,6 +450,8 @@ def decide(state, config, source_id, event):
                 if _ineligible(members.get(target)):
                     return result("blocked", "fallback_unavailable")
                 reasons.add(reason)
+            if recipient_rules is not None:
+                recipient_rules.setdefault(target, set()).add(rule["id"])
             if recipients.setdefault(target, policy) != policy:
                 return result("blocked", "policy_conflict")
 

@@ -40,6 +40,18 @@ def simulate(state, config, actor, body):
 
 
 def history(db, state, config, actor, path, query):
+    def readable_rules(record):
+        # Historical delivery evidence survives a rule deletion or transfer.
+        # Only show scoped readers references they can still inspect.
+        if actor["role"] in {"lead", "agent"}:
+            record["subscription_ids"] = [
+                sid
+                for sid in record["subscription_ids"]
+                if (sub := state["subscriptions"].get(sid))
+                and registry.can_read(state, config, actor, sub)
+            ]
+        return record
+
     parts = path.strip("/").split("/")
     if path == "/audit":
         if actor["role"] not in {"admin", "chief", "operator"}:
@@ -84,13 +96,18 @@ def history(db, state, config, actor, path, query):
                 if not decision:
                     raise Error(503, "evaluation_pending")
                 deliveries = [
-                    json.loads(d[0])
+                    readable_rules(json.loads(d[0]))
                     for d in db.execute(
                         "SELECT data FROM deliveries WHERE event_id=?", (row["id"],)
                     )
                 ]
                 if actor["role"] in {"lead", "agent"}:
                     decision.pop("initial_agent_ids", None)
+                    readable_rules(decision)
+                    decision["subscription_revisions"] = {
+                        sid: decision["subscription_revisions"][sid]
+                        for sid in decision["subscription_ids"]
+                    }
                 result.update(
                     **decision, source_id=row["source"], deliveries=deliveries
                 )
@@ -106,14 +123,14 @@ def history(db, state, config, actor, path, query):
                 state, actor, row["agent"]
             ):
                 continue
-            item = json.loads(row["data"])
+            item = readable_rules(json.loads(row["data"]))
             if parts[0] == "executions":
                 if not row["execution"] or len(parts) != 2:
                     continue
                 item = json.loads(row["execution"])
             if len(parts) == 2 and item["id"] == parts[1]:
                 return item
-            if all(
+            if len(parts) == 1 and all(
                 k not in query or query[k] == item[k]
                 for k in ("event_id", "agent_id", "state")
             ):

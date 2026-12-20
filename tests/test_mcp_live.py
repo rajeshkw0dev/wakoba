@@ -170,4 +170,51 @@ def test_mcp_trace_and_denied_transfer(tmp_path, monkeypatch):
                 for entry in audit
             )
 
+            own = await call(
+                lead,
+                "set_subscription",
+                subscription={
+                    **rule,
+                    "recipient": {"resolve": "agent", "agent_id": ids[1]},
+                },
+                dry_run=False,
+                idempotency_key="bo-watch",
+            )
+            fanout = await admin.post(
+                "/hooks/generic/g",
+                headers={"Authorization": "Bearer s"},
+                json={**event, "id": "shared-build"},
+            )
+            eid = fanout.raise_for_status().json()["receipt_id"]
+            async with connect("limited") as agent:
+                page = (
+                    (await agent.get("/api/v1/deliveries", params={"event_id": eid}))
+                    .raise_for_status()
+                    .json()
+                )
+                (delivery,) = page["items"]
+                assert delivery["subscription_ids"] == [own["resource_id"]]
+                detail = await agent.get("/api/v1/deliveries/" + delivery["id"])
+                assert detail.json() == delivery
+            full = await call(lead, "trace_event", event_id=eid)
+            assert len(full["items"][0]["subscription_revisions"]) == 2
+            evidence = (
+                (await admin.get(f"/api/v1/events/{eid}/trace"))
+                .raise_for_status()
+                .json()
+            )
+            assert all(len(d["subscription_ids"]) == 1 for d in evidence["deliveries"])
+            await call(
+                lead,
+                "remove_subscription",
+                subscription_id=own["resource_id"],
+                expected_revision=1,
+                dry_run=False,
+                idempotency_key="remove-bo",
+            )
+            async with connect("limited") as agent:
+                after = await agent.get("/api/v1/deliveries/" + delivery["id"])
+                assert after.raise_for_status().json()["subscription_ids"] == []
+            assert await call(lead, "trace_event", event_id=eid) == full
+
     asyncio.run(run())
