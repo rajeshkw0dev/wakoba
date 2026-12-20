@@ -7,6 +7,16 @@ from contextlib import contextmanager
 from .common import now, uid
 
 DDL = """
+CREATE TABLE IF NOT EXISTS migration (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+CREATE TABLE IF NOT EXISTS shadow (
+    source TEXT, family TEXT, version INTEGER, incoming TEXT, fingerprint TEXT,
+    receipt TEXT, action TEXT, data TEXT, at TEXT, PRIMARY KEY(source,family,version,incoming));
+CREATE TABLE IF NOT EXISTS predecessor (
+    source TEXT, family TEXT, action TEXT, disposition TEXT,
+    PRIMARY KEY(source,family,action));
+CREATE TABLE IF NOT EXISTS boundaries (
+    source TEXT, family TEXT, mode TEXT, at TEXT, digest TEXT, handoff TEXT, rollback TEXT,
+    PRIMARY KEY(source,family));
 CREATE TABLE IF NOT EXISTS registry (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER, data TEXT);
 CREATE TABLE IF NOT EXISTS events (

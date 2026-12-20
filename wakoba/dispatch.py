@@ -5,12 +5,12 @@ import json
 
 import httpx
 
-from . import recovery, routing
+from . import migration, recovery, routing
 from .common import Error, now, uid, validate
 from .store import snapshot, transaction
 
 
-def admit(database, source_id, event):
+def admit(database, source_id, event, config=None):
     validate("event", event)
     identity = source_id, event["source"], event["id"]
     meaningful = {k: v for k, v in event.items() if k != "time"}
@@ -18,24 +18,36 @@ def admit(database, source_id, event):
         json.dumps(meaningful, sort_keys=True).encode()
     ).hexdigest()
     with transaction(database, True) as db:
-        prior = db.execute(
-            "SELECT id,fingerprint FROM events WHERE source=? AND origin=? AND incoming=?",
-            identity,
-        ).fetchone()
-        if prior:
-            if prior["fingerprint"] != fingerprint:
-                raise Error(409, "conflicting_event")
-            return prior["id"], True
-        eid = uid("evt")
-        db.execute(
-            "INSERT INTO events VALUES (?,?,?,?,?,?,NULL)",
-            (eid, *identity, fingerprint, json.dumps(event)),
-        )
-        db.execute(
-            "INSERT INTO evaluations VALUES (?,?,?)",
-            (eid, recovery.clock(), recovery.clock() + recovery.WINDOW),
-        )
-        return eid, False
+        kind = migration.family(event)
+        mode = migration.owner(db, source_id, kind)
+        if mode == "live" and (
+            receipt := migration.claimed(db, source_id, kind, event)
+        ):
+            return receipt, True
+        if mode in ("live", "direct"):
+            return _admit_live(db, source_id, event, identity, fingerprint)
+    return migration.shadow(database, config, source_id, event, fingerprint, mode)
+
+
+def _admit_live(db, source_id, event, identity, fingerprint):
+    prior = db.execute(
+        "SELECT id,fingerprint FROM events WHERE source=? AND origin=? AND incoming=?",
+        identity,
+    ).fetchone()
+    if prior:
+        if prior["fingerprint"] != fingerprint:
+            raise Error(409, "conflicting_event")
+        return prior["id"], True
+    eid = uid("evt")
+    db.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?,?,NULL)",
+        (eid, *identity, fingerprint, json.dumps(event)),
+    )
+    db.execute(
+        "INSERT INTO evaluations VALUES (?,?,?)",
+        (eid, recovery.clock(), recovery.clock() + recovery.WINDOW),
+    )
+    return eid, False
 
 
 def evaluate(state, config, source, event, *, recipient_rules=None):
@@ -174,6 +186,11 @@ def process(database, config, did):
             return
         version, state = snapshot(db)
         d = json.loads(job["data"])
+        if job["mode"] != "lookup" and migration.owner(
+            db, job["source"], migration.family(json.loads(job["event"]))
+        ) not in {"direct", "live"}:
+            recovery.stop(db, d, "dispatch_disabled")
+            return
         if (
             job["transport"] != ("outpost" if "outpost" in config else "http")
             or job["binding"] != recovery.binding(config)
@@ -234,6 +251,15 @@ def process(database, config, did):
         )
     with transaction(database, True) as db:
         if owns(db, job):
+            if (
+                evidence["state"] == "rejected"
+                and migration.owner(
+                    db, job["source"], migration.family(json.loads(job["event"]))
+                )
+                == "rolled_back"
+            ):
+                recovery.stop(db, d, "rollback_unconfirmed")
+                return
             recovery.settle(db, config, job, d, evidence)
 
 

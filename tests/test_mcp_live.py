@@ -5,6 +5,7 @@ import asyncio
 import httpx
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from wakoba import migration
 from wakoba.app import create_app
 from wakoba.mcp import make_server
 
@@ -15,7 +16,7 @@ async def call(session, name, **args):
     return result.structuredContent
 
 
-def test_mcp_trace_and_denied_transfer(tmp_path, monkeypatch):
+def test_mcp_trace_and_denied_transfer(tmp_path, monkeypatch, switch_family):
     starts = []
 
     def receiver(url, *, json, **kwargs):
@@ -109,6 +110,13 @@ def test_mcp_trace_and_denied_transfer(tmp_path, monkeypatch):
             }
             preview = await call(lead, "simulate_event", source_id="g", event=event)
             assert preview["agent_ids"] == [ids[0]] and not starts
+            db = tmp_path / "test.db"
+            migration.enable(db)
+            shadow = await admin.post(
+                "/hooks/generic/g", headers={"Authorization": "Bearer s"}, json=event
+            )
+            assert shadow.status_code == 202 and not starts
+            switch_family(db, "g", "generic", "build")
             receipt = await admin.post(
                 "/hooks/generic/g", headers={"Authorization": "Bearer s"}, json=event
             )
