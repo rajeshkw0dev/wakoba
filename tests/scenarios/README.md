@@ -27,7 +27,7 @@ Observe the normalized decision, recipients, transport attempts, destination rec
 | ID | Input or fault | Required outcome |
 | --- | --- | --- |
 | A10 | Deliver queued and in-progress workflow notifications. | Both decisions explain suppression. No delivery or model start. |
-| A11 | Complete run 900 attempt 2 for H2. Two subscriptions match Ash. | One delivery and one start for Ash. Both matching subscriptions are discoverable in the trace. |
+| A11 | Complete run 900 attempt 2 for H2. Two subscriptions match Ash. | One delivery and one start for Ash. The REST and MCP traces show both matching IDs and their original revisions after a rule edit. |
 | A12 | Complete a run for H1, then report attempt 1 for H2 after attempt 2 is current. | Both events are superseded. Neither wakes an agent. |
 | A13 | Merge the PR after routing but before the first send. | The final freshness check supersedes the delivery with zero starts. |
 | A14 | Reassign the PR from Ash to Bo before dispatch. | Record the change in ownership. Only Bo starts, exactly once. |
@@ -45,9 +45,9 @@ Observe the normalized decision, recipients, transport attempts, destination rec
 | A21 | Return a retryable failure with confirmed non-acceptance on every send. Disable fallback. | With an immediate first send and default delays, four sends including the initial attempt, one dead letter and one escalation. Advancing the clock again creates no new work. |
 | A22 | Resolve an externally introduced fallback cycle between unavailable Ash and Bo. | Stop before revisiting Ash and report the cycle once. No repeated recipient or recursive escalation. |
 | A23 | Pause the matching subscription between enqueue and first send. | Record the new revision and suppress the pending send. No agent starts. |
-| A24 | Tamper with a signed payload before submission. | Reject authentication. No dispatchable event, delivery or execution is created. |
+| A24 | Tamper with a signed payload before submission. | Reject authentication. Also reject an authentic generic submission claiming a GitHub or router event, and a GitHub event outside its source allowlist. No delivery or execution is created. |
 | A25 | An agent attempts to transfer a teammate's subscriptions through MCP without authority. | Deny the mutation, record the actor and outcome, and preserve every original revision. |
-| A26 | Simulate a current build for paused Ash. | Explain the proposed fallback to Sam. Create no live delivery, send, wake or consumed deduplication key. The real event still delivers once. |
+| A26 | Simulate a current build for paused Ash. | Explain the proposed fallback to Sam. Create no live delivery, send, wake or consumed deduplication key. Refuse an unauthorized source ID, even with a valid-looking event URI. The real event still delivers once. |
 | A27 | An authorized lead transfers Ash's subscriptions and eligible queued work to Bo, then repeats the same request. | One effective transfer. Only Bo starts the pending item. An already-running Ash execution remains untouched. |
 | A28 | Stop router, transport and destination with one queued event, one accepted event and one completed event. Restore them in reverse order. | Reconcile persisted evidence. Resume the queued delivery once, follow the accepted receipt without resending and leave the completed execution untouched. |
 

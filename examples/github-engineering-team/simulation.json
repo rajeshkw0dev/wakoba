@@ -1,4 +1,5 @@
 {
+  "source_id": "src_github",
   "event": {
     "specversion": "1.0",
     "id": "ci:900:2",

@@ -19,6 +19,14 @@ This proposal uses a small set of typed predicates. Neither webhook content nor 
 
 Catalogue entries describe planned integrations. Discover the installed subset from the event-types endpoint. An unsupported event or predicate is a validation error on subscription creation. An unexpected incoming type is recorded as ignored without dispatch.
 
+## Bind the source before matching
+
+Use the authenticated workspace and source ID as the isolation boundary for event identity, deduplication and lookup. Two installations can legitimately receive the same CloudEvent. A changed source URL in the payload cannot select a new installation.
+
+- Require a nonempty repository allowlist for every GitHub source. Compare the signed payload with the provider binding and allowlist before resolving agents. Unknown repositories cannot fall through to a generic subscription.
+- Accept only `generic.event` at the generic endpoint. Its credential cannot create internal router events or impersonate another provider. Only Wakoba produces `router.*` diagnostics.
+- For previews, require an authorized `source_id` and a matching event origin. Treat assumed agent state as temporary input. A preview can neither override access checks nor supply an address for a lookup.
+
 ## Resolve a recipient
 
 | Resolver | Required evidence |

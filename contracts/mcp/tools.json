@@ -327,6 +327,8 @@
               "type": "object",
               "properties": {
                 "event_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+                "subscription_revisions": {"type": "object", "propertyNames": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, "additionalProperties": {"type": "integer", "minimum": 1}},
                 "source_event_id": {"type": "string", "minLength": 1, "maxLength": 240},
                 "source": {"type": "string", "format": "uri", "minLength": 1},
                 "event_type": {
@@ -370,16 +372,18 @@
                         ]
                       },
                       "attempts": {"type": "integer", "minimum": 0},
-                      "execution_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 240}, {"type": "null"}]},
+                      "execution_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, {"type": "null"}]},
                       "reason": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 240}, {"type": "null"}]},
                       "revision": {"type": "integer", "minimum": 1}
                     },
+                    "if": {"properties": {"state": {"enum": ["started", "completed"]}}},
+                    "then": {"properties": {"execution_id": {"type": "string"}, "attempts": {"minimum": 1}}},
                     "required": ["id", "agent_id", "state", "attempts", "execution_id", "reason", "revision"],
                     "additionalProperties": false
                   }
                 }
               },
-              "required": ["event_id", "source_event_id", "source", "event_type", "decision", "reason", "deliveries"],
+              "required": ["event_id", "source_id", "subscription_revisions", "source_event_id", "source", "event_type", "decision", "reason", "deliveries"],
               "additionalProperties": false
             }
           },
@@ -421,7 +425,7 @@
                   "enum": ["failed", "dead_lettered"]
                 },
                 "attempts": {"type": "integer", "minimum": 0},
-                "execution_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 240}, {"type": "null"}]},
+                "execution_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, {"type": "null"}]},
                 "reason": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 240}, {"type": "null"}]},
                 "revision": {"type": "integer", "minimum": 1}
               },
@@ -442,6 +446,7 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "source_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
           "event": {
             "type": "object",
             "properties": {
@@ -467,7 +472,7 @@
             "additionalProperties": false
           }
         },
-        "required": ["event"],
+        "required": ["source_id", "event"],
         "additionalProperties": false
       },
       "outputSchema": {

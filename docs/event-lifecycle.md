@@ -6,7 +6,7 @@
 
 Keep three identities separate.
 
-- **Incoming event.** Use the source and event ID to recognize a provider redelivery. Keep provider request IDs for correlation. A conflicting payload under the same immutable identity must be investigated before dispatch.
+- **Incoming event.** Within one workspace and configured source, use the envelope source and event ID to recognize a provider redelivery. Keep provider request IDs for correlation. A conflicting payload under the same immutable identity must be investigated before dispatch.
 - **Logical action.** Derive a stable key from the source scope, event family, work item and meaningful transition. A CI completion uses the repository, workflow run and attempt. A mention uses the repository, comment identity and actionable revision. Changes to incidental timestamps do not create new work.
 - **Delivery.** Resolve and deduplicate recipients for the action. Assign each intended recipient a stable delivery ID and preserve it across retries. A handoff to a different recipient creates a linked successor after the prior delivery is proven unstarted and closed to new starts.
 
@@ -47,6 +47,10 @@ The delivery state is the strongest confirmed outcome. Observations can skip int
 Validate the requested mode against destination capabilities before enabling the route. A transport's HTTP 202, a reserved run ID and an actual start are three distinct observations. A route satisfied by HTTP acceptance may never observe an execution. Preserve unknown execution fields as unknown.
 
 A late receipt cannot move an execution backward. A late failure after a confirmed start belongs to that execution. Preserve the original start and surface the failure without automatically starting the task again. The application that owns the work decides whether to attempt a new task.
+
+An `execution_id` references a Wakoba execution record with verified start evidence. Preserve the destination's reserved ID separately until that evidence arrives. Every started or completed delivery must have at least one attempt and an execution reference. The execution record has a null finish time while running and a confirmed finish time on termination.
+
+The trace binds the ledger event to its configured source. Its `subscription_revisions` map preserves the version of every matching rule for the decision, including coalesced matches. Keep earlier decisions in audit history when revalidation changes the route. An unmatched event has an empty map.
 
 ## 4. Recover safely
 

@@ -55,7 +55,8 @@
         {
           "type": "string",
           "minLength": 1,
-          "maxLength": 240
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
         },
         {
           "type": "null"
@@ -121,5 +122,25 @@
     "execution_id",
     "reason"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "state": {
+        "enum": [
+          "started",
+          "completed"
+        ]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "attempts": {
+        "minimum": 1
+      }
+    }
+  }
 }

@@ -26,7 +26,7 @@ A source, destination or agent is referenced by an opaque ID. Runtime mappings a
 
 ### Administrative and runtime state
 
-An agent must be administratively enabled in Wakoba and eligible in the destination runtime. A pause in either system prevents a new start. A busy but enabled runtime may accept a queued delivery. Unknown availability requires reconciliation before dispatch when the destination requires a live eligibility check.
+An agent must be administratively enabled in Wakoba and eligible in the destination runtime. A routing pause prevents new dispatch. The runtime must enforce its own pause at start time. For already accepted work, verify cancellation or expiry before handing it to another recipient. A busy but enabled runtime may accept a queued delivery. Unknown availability requires reconciliation before dispatch when the destination requires a live eligibility check.
 
 The destination must enforce its own enablement check at start time. A change can happen between lookup and dispatch. When runtime changes and router changes cannot be atomic, pause routing first, report partial completion, and reconcile before resuming. A subscription transfer cannot confer credentials or cancel a running execution.
 

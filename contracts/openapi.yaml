@@ -10,9 +10,10 @@ info:
     greater authority. Use the ledger event_id from listEvents for event paths, never the
     provider's source-local CloudEvents id. A null next_cursor ends a listing.
 
-    All management mutations require Idempotency-Key. Replay of the same key, principal, operation,
-    path, query, preconditions and body rechecks authorization and returns the recorded response before checking the
-    current revision. Reusing a key with different inputs returns 409. Use a new key to
+    All management mutations require Idempotency-Key. On an identical retry, recheck
+    authorization before returning the stored response, even if the revision has since
+    changed. Bind keys to the workspace and principal. Compare the operation, path,
+    query, preconditions and body. Reusing a key with different inputs returns 409. Use a new key to
     apply a preview. Never retry an ambiguous delivery by inventing a new event ID.
 
     For existing resources, send the last observed revision as a quoted If-Match value.
@@ -706,14 +707,16 @@ paths:
       operationId: ingestGeneric
       summary: Accept generic events after authentication
       description: >-
-        Validate source binding and payload before admission. Persist before returning 202. Suppressed redeliveries return the prior receipt without waking an agent.
+        Require a generic source and its own credential. Bind the envelope source to
+        that configured origin. Generic senders cannot emit privileged event types.
+        Persist before returning 202. Return the original receipt on duplicate delivery.
       security: [{ sourceToken: [] }]
       parameters:
         - { $ref: '#/components/parameters/HookSourceId' }
       requestBody:
         required: true
         content:
-          application/json: { schema: { $ref: '#/components/schemas/Event' } }
+          application/json: { schema: { $ref: '#/components/schemas/GenericEvent' } }
       responses:
         '202': { $ref: '#/components/responses/Ingest' }
         '200': { $ref: '#/components/responses/Duplicate' }
@@ -852,11 +855,19 @@ components:
         valid: { type: boolean }
         errors: { $ref: '#/components/schemas/Strings' }
         warnings: { $ref: '#/components/schemas/Strings' }
+    GenericEvent:
+      allOf:
+        - { $ref: '#/components/schemas/Event' }
+        - type: object
+          properties:
+            type: { const: generic.event }
     SimulationInput:
       type: object
       additionalProperties: false
-      required: [event]
+      description: Check source scope and origin before applying hypothetical state. Never fetch a supplied URI.
+      required: [source_id, event]
       properties:
+        source_id: { $ref: '#/components/schemas/Id' }
         event: { $ref: '#/components/schemas/Event' }
         assume:
           type: object
@@ -876,8 +887,15 @@ components:
         subscription_ids: { type: array, items: { $ref: '#/components/schemas/Id' } }
     Trace:
       type: object
-      required: [event, decision, reason, deliveries]
+      required: [event_id, source_id, event, decision, reason, subscription_revisions, deliveries]
       properties:
+        event_id: { $ref: '#/components/schemas/Id' }
+        source_id: { $ref: '#/components/schemas/Id' }
+        subscription_revisions:
+          description: Matched rule IDs mapped to their revisions at decision time, empty if unmatched.
+          type: object
+          propertyNames: { $ref: '#/components/schemas/Id' }
+          additionalProperties: { $ref: '#/components/schemas/Revision' }
         event: { $ref: '#/components/schemas/Event' }
         decision: { $ref: '#/components/schemas/Decision' }
         reason: { type: string, minLength: 1 }
@@ -909,6 +927,16 @@ components:
         duplicate: { type: boolean }
     Execution:
       type: object
+      description: Created only on confirmed start. A reserved runtime ID alone does not create an execution.
+      if:
+        properties:
+          state: { const: started }
+      then:
+        properties:
+          finished_at: { type: 'null' }
+      else:
+        properties:
+          finished_at: { type: string, format: date-time }
       required: [id, delivery_id, runtime_run_id, state, started_at, finished_at]
       properties:
         id: { $ref: '#/components/schemas/Id' }
@@ -954,7 +982,17 @@ components:
       properties:
         api: { type: string }
         service: { type: string }
+    RepositoryScope:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items: { type: string, pattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' }
     SourceCreate:
+      if:
+        properties:
+          type: { const: github }
+      then:
+        required: [repositories]
       type: object
       additionalProperties: false
       required: [name, type, enabled, credential_ref]
@@ -963,7 +1001,7 @@ components:
         type: { type: string, enum: [github, grafana, generic] }
         enabled: { type: boolean }
         credential_ref: { $ref: '#/components/schemas/Id' }
-        repositories: { $ref: '#/components/schemas/Strings' }
+        repositories: { $ref: '#/components/schemas/RepositoryScope' }
     SourceUpdate:
       type: object
       additionalProperties: false
@@ -972,7 +1010,7 @@ components:
         name: { type: string, minLength: 1 }
         enabled: { type: boolean }
         credential_ref: { $ref: '#/components/schemas/Id' }
-        repositories: { $ref: '#/components/schemas/Strings' }
+        repositories: { $ref: '#/components/schemas/RepositoryScope' }
     Source:
       type: object
       required: [id, revision, name, type, enabled]
@@ -982,7 +1020,7 @@ components:
         name: { type: string }
         type: { type: string }
         enabled: { type: boolean }
-        repositories: { $ref: '#/components/schemas/Strings' }
+        repositories: { $ref: '#/components/schemas/RepositoryScope' }
     DestinationCreate:
       type: object
       additionalProperties: false

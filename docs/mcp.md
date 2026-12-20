@@ -69,6 +69,8 @@ An example of successful `structuredContent` follows. The trace succeeded even t
   "items": [
     {
       "event_id": "evt_42",
+      "source_id": "src_github",
+      "subscription_revisions": {"sub_ci": 7},
       "source": "urn:github:example/widgets",
       "source_event_id": "ci:701:1",
       "event_type": "github.ci.completed",
