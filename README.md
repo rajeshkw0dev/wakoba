@@ -4,13 +4,13 @@
 
 Wakoba is a self-hosted event router for AI agents. It answers three questions about an incoming event. Does anyone need to act? Who owns the work now? Did their runtime actually start it?
 
-**v0.1 local preview.** [Run the quickstart](docs/local.md) to send a synthetic event twice and observe one runtime start. This checkout includes a SQLite service, GitHub and generic ingress, a loopback HTTP receiver and a scoped MCP adapter. Recovery after a crash is planned for v0.2.
+**v0.2 local preview.** [Run the quickstart](docs/local.md) to send a synthetic event twice and observe one runtime start. This checkout includes a SQLite service, GitHub and generic ingress, a loopback HTTP receiver and a scoped MCP adapter. See [restart recovery and optional Outpost delivery](docs/recovery.md).
 
 ## Why Wakoba
 
 Imagine a pull request gets a green CI result. GitHub sends the result twice. The assigned engineer has been paused, a team lead is available, and a newer commit might already be building.
 
-Wakoba checks the current head and owner before waking anyone. An obsolete result ends with a recorded reason. A current result goes to the eligible owner or a configured fallback. If the runtime accepts the request but the connection drops, v0.1 leaves the delivery unconfirmed and avoids an automatic resend.
+Wakoba checks the current head and owner before waking anyone. An obsolete result ends with a recorded reason. A current result goes to the eligible owner or a configured fallback. If the runtime accepts the request but the connection drops, Wakoba looks up the original delivery ID before considering a retry.
 
 “Once” is the design goal for an effective action. It requires a destination that honors stable delivery IDs and exposes evidence. When the outcome is ambiguous, Wakoba must show that uncertainty.
 

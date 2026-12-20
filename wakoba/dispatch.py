@@ -1,11 +1,11 @@
-"""Commit the intent before any external effect. v0.1 never retries an uncertain send."""
+"""Admit and evaluate independently of sending. No network I/O under a write lock."""
 
 import hashlib
 import json
 
 import httpx
 
-from . import routing
+from . import recovery, routing
 from .common import Error, now, uid, validate
 from .store import snapshot, transaction
 
@@ -31,6 +31,10 @@ def admit(database, source_id, event):
             "INSERT INTO events VALUES (?,?,?,?,?,?,NULL)",
             (eid, *identity, fingerprint, json.dumps(event)),
         )
+        db.execute(
+            "INSERT INTO evaluations VALUES (?,?,?)",
+            (eid, recovery.clock(), recovery.clock() + recovery.WINDOW),
+        )
         return eid, False
 
 
@@ -54,6 +58,8 @@ def dispatch(database, config, eid):
     with transaction(database) as db:
         row = db.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
         version, state = snapshot(db)
+    if not row or row["decision"]:
+        return
     source, event = row["source"], json.loads(row["event"])
     initial = evaluate(state, config, source, event)
     recipient_rules = {}
@@ -66,10 +72,27 @@ def dispatch(database, config, eid):
     with transaction(database, True) as db:
         if db.execute("SELECT decision FROM events WHERE id=?", (eid,)).fetchone()[0]:
             return
-        if snapshot(db)[0] != version:
+        task = db.execute("SELECT * FROM evaluations WHERE id=?", (eid,)).fetchone()
+        if not task:
+            return
+        if recovery.clock() >= task["deadline"]:
             final = dict(
                 decision="blocked",
-                reason="registry_changed",
+                reason="evaluation_expired",
+                agent_ids=[],
+                subscription_ids=[],
+            )
+        elif final["reason"] == "provider_unavailable" or snapshot(db)[0] != version:
+            db.execute(
+                "UPDATE evaluations SET due=? WHERE id=?",
+                (min(task["deadline"], recovery.clock() + 30), eid),
+            )
+            return
+        db.execute("DELETE FROM evaluations WHERE id=?", (eid,))
+        if source not in config["sources"]:
+            final = dict(
+                decision="blocked",
+                reason="source_removed",
                 agent_ids=[],
                 subscription_ids=[],
             )
@@ -103,113 +126,177 @@ def dispatch(database, config, eid):
                 created_at=now(),
                 updated_at=now(),
             )
-            validate("delivery", delivery)
-            inserted = db.execute(
-                """INSERT INTO deliveries VALUES (?,?,?,?,?,?,NULL)
-                ON CONFLICT(source,action,agent) DO NOTHING""",
-                (
-                    delivery["id"],
-                    eid,
-                    source,
-                    routing.action_key(event),
-                    aid,
-                    json.dumps(delivery),
-                ),
-            )
-            if inserted.rowcount:
-                pending.append(delivery)
-    for index, delivery in enumerate(pending):
-        # A slow first receiver can leave later fan-out targets stale.
-        if (
-            index
-            and delivery["agent_id"]
-            not in evaluate(state, config, source, event)["agent_ids"]
-        ):
-            delivery.update(
-                state="superseded",
-                reason="source_changed",
-                revision=2,
-                updated_at=now(),
-            )
-            with transaction(database, True) as db:
+            ack = state["subscriptions"][delivery["subscription_ids"][0]]["delivery"][
+                "acknowledgement"
+            ]
+            if recovery.enqueue(
+                db, delivery, source, routing.action_key(event), config, ack
+            ):
                 db.execute(
-                    "UPDATE deliveries SET data=? WHERE id=?",
-                    (json.dumps(delivery), delivery["id"]),
+                    "UPDATE jobs SET deadline=? WHERE id=?",
+                    (task["deadline"], delivery["id"]),
                 )
-            continue
-        send(
-            database,
-            config,
-            version,
-            delivery,
-            state["agents"][delivery["agent_id"]]["external_id"],
-            event,
-        )
+                pending.append(delivery["id"])
+    for did in pending:
+        process(database, config, did)
 
 
-def send(database, config, version, delivery, external_id, event):
-    with transaction(database, True) as db:
-        if snapshot(db)[0] != version:
-            delivery.update(state="superseded", reason="registry_changed")
-        else:
-            delivery.update(state="sent", attempts=1)
-        delivery.update(revision=2, updated_at=now())
-        db.execute(
-            "UPDATE deliveries SET data=? WHERE id=?",
-            (json.dumps(delivery), delivery["id"]),
-        )
-    if delivery["state"] != "sent":
-        return
-    body = dict(
-        delivery_id=delivery["id"],
-        external_id=external_id,
-        event=event,
-        reason=delivery["reason"],
+def claim(db, did):
+    """Fence the validation and I/O separately. A lost send can only resume as lookup."""
+    at = recovery.clock()
+    changed = db.execute(
+        """UPDATE jobs SET lease=?,fence=fence+1
+                            WHERE id=? AND due<=? AND lease<=?""",
+        (at + 45, did, at, at),
     )
-    headers = {
-        "Idempotency-Key": delivery["id"],
-        "Authorization": "Bearer " + config["receiver_token"],
-    }
-    execution = None
-    try:
-        response = httpx.post(
-            config["receiver"],
-            json=body,
-            headers=headers,
-            timeout=5,
-            trust_env=False,
-            follow_redirects=False,
-        )
-        response.raise_for_status()
-        delivery.update(state="accepted")
-        if response.content:
-            ack = response.json()
-            if ack["delivery_id"] != delivery["id"]:
-                raise ValueError
-            validate("Id", ack["receipt_id"])
-            delivery.update(receipt_id=ack["receipt_id"])
-            if "started_at" in ack:
-                candidate = dict(
-                    id=uid("exe"),
-                    delivery_id=delivery["id"],
-                    runtime_run_id=ack["runtime_run_id"],
-                    state="started",
-                    started_at=ack["started_at"],
-                    finished_at=None,
-                )
-                validate("Execution", candidate)
-                execution = candidate
-                delivery.update(state="started", execution_id=execution["id"])
-    except (httpx.HTTPError, Error, ValueError, TypeError, KeyError):
-        delivery["reason"] = "unconfirmed"
-    delivery.update(updated_at=now(), revision=3)
-    validate("delivery", delivery)
+    if not changed.rowcount:
+        return None
+    return db.execute(
+        """SELECT j.*,d.data,d.source,e.event FROM jobs j JOIN deliveries d ON j.id=d.id
+                      JOIN events e ON e.id=d.event_id WHERE j.id=?""",
+        (did,),
+    ).fetchone()
+
+
+def owns(db, job):
+    return db.execute(
+        "SELECT 1 FROM jobs WHERE id=? AND fence=? AND lease>?",
+        (job["id"], job["fence"], recovery.clock()),
+    ).fetchone()
+
+
+def process(database, config, did):
+    from . import transport
+
     with transaction(database, True) as db:
-        db.execute(
-            "UPDATE deliveries SET data=?,execution=? WHERE id=?",
-            (
-                json.dumps(delivery),
-                json.dumps(execution) if execution else None,
-                delivery["id"],
+        job = claim(db, did)
+        if not job:
+            return
+        version, state = snapshot(db)
+        d = json.loads(job["data"])
+        if (
+            job["transport"] != ("outpost" if "outpost" in config else "http")
+            or job["binding"] != recovery.binding(config)
+            or d["destination_id"] != config["destination_id"]
+        ):
+            recovery.stop(db, d, "transport_changed")
+            return
+    if job["mode"] == "lookup":
+        evidence = transport.lookup(config, did)
+    else:
+        event = json.loads(job["event"])
+        rules = {}
+        decision = evaluate(state, config, job["source"], event, recipient_rules=rules)
+        with transaction(database, True) as db:
+            if not owns(db, job):
+                return
+            if recovery.clock() >= job["deadline"]:
+                recovery.stop(db, d, "start_deadline", safe=True)
+                return
+            if (
+                version != snapshot(db)[0]
+                or decision["reason"] == "provider_unavailable"
+            ):
+                recovery.persist(
+                    db, d, "ready", min(job["deadline"], recovery.clock() + 15)
+                )
+                return
+            if not revalidate(db, job, state, config, d, decision, rules):
+                return
+            d.update(
+                state="sent",
+                attempts=d["attempts"] + 1,
+                revision=d["revision"] + 1,
+                updated_at=recovery.timestamp(recovery.clock()),
+            )
+            recovery.observe(db, d, "sending")
+            db.execute("UPDATE deliveries SET data=? WHERE id=?", (json.dumps(d), did))
+            db.execute("UPDATE jobs SET mode='lookup' WHERE id=?", (did,))
+        evidence = transport.send(
+            config,
+            dict(
+                delivery_id=did,
+                external_id=state["agents"][d["agent_id"]]["external_id"],
+                event=event,
+                reason=d["reason"],
+                expires_at=recovery.timestamp(job["deadline"]),
             ),
         )
+    with transaction(database, True) as db:
+        if owns(db, job):
+            recovery.settle(db, config, job, d, evidence)
+
+
+def revalidate(db, job, state, config, d, decision, rules):
+    """Manual replacements still require valid underlying work and current scope."""
+    agent = state["agents"].get(d["agent_id"])
+    source = config["sources"].get(job["source"])
+    ids = d["subscription_ids"]
+    revisions = {
+        sid: state["subscriptions"].get(sid, {}).get("revision") for sid in ids
+    }
+    recovery.observe(db, d, "checked", revisions)
+    # Fixed transfers change the binding. Explicit reroutes and fallbacks retain it.
+    matches = rules.get(job["original"], set()) | rules.get(d["agent_id"], set())
+    if (
+        decision["decision"] not in ("route", "reroute")
+        or not matches.intersection(ids)
+        or not source
+        or not agent
+        or source["group"] not in agent["groups"]
+    ):
+        d.update(
+            state="superseded",
+            reason=decision["reason"] if not matches else "binding_changed",
+        )
+        recovery.persist(db, d, "done", None)
+        return False
+    active = sorted(matches.intersection(ids))
+    d["subscription_ids"] = active
+    policies = [state["subscriptions"][sid]["delivery"] for sid in active]
+    if any(policy["acknowledgement"] != job["ack"] for policy in policies):
+        d.update(state="superseded", reason="acknowledgement_changed")
+        recovery.persist(db, d, "done", None)
+        return False
+    # Retry outcomes overwrite the child's reason. The superseded parent keeps
+    # the original handoff reason, so fallback authorization survives retries.
+    if job["parent"]:
+        parent = db.execute(
+            "SELECT data FROM deliveries WHERE id=?", (job["parent"],)
+        ).fetchone()
+        handoff = json.loads(parent["data"])["reason"] if parent else None
+    else:
+        handoff = None
+    if handoff in ("agent_unavailable", "attempts_exhausted", "operator_fallback"):
+        for policy in policies:
+            if policy["fallback"] == "team_lead":
+                valid = (
+                    config.get("leads", {}).get(source["group"]) == agent["external_id"]
+                )
+            else:
+                valid = policy.get("fallback_agent_id") == d["agent_id"]
+            if not valid:
+                d.update(state="superseded", reason="fallback_changed")
+                recovery.persist(db, d, "done", None)
+                return False
+    if routing._ineligible(agent):
+        recovery.fallback(db, config, d, "agent_unavailable")
+        return False
+    return True
+
+
+def sweep(database, config):
+    """Bound the batch and let the database fence concurrent sweepers."""
+    at = recovery.clock()
+    with transaction(database) as db:
+        events = db.execute(
+            "SELECT id FROM evaluations WHERE due<=? ORDER BY due LIMIT 32", (at,)
+        ).fetchall()
+        jobs = db.execute(
+            "SELECT id FROM jobs WHERE due<=? AND lease<=? ORDER BY due LIMIT 64",
+            (at, at),
+        ).fetchall()
+    for row in events:
+        dispatch(database, config, row["id"])
+    for row in jobs:
+        process(database, config, row["id"])

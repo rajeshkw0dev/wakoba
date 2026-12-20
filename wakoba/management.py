@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 
-from . import registry, routing
+from . import controls, registry, routing
 from .common import Error, page, validate
 from .store import audit, snapshot, transaction
 
@@ -101,6 +101,11 @@ def history(db, state, config, actor, path, query):
                         "SELECT data FROM deliveries WHERE event_id=?", (row["id"],)
                     )
                 ]
+                deliveries = [
+                    d
+                    for d in deliveries
+                    if registry.visible(state, actor, d["agent_id"])
+                ]
                 if actor["role"] in {"lead", "agent"}:
                     decision.pop("initial_agent_ids", None)
                     readable_rules(decision)
@@ -116,6 +121,47 @@ def history(db, state, config, actor, path, query):
             items.append(result)
         if len(parts) == 1:
             return page(items, actor, path, query)
+    if len(parts) == 3 and parts[0] == "deliveries" and parts[2] == "recovery":
+        delivery = history(db, state, config, actor, "/deliveries/" + parts[1], {})
+        did = delivery["id"]
+        job = db.execute(
+            "SELECT mode,due,deadline,transport,ack,parent FROM jobs WHERE id=?", (did,)
+        ).fetchone()
+        if not job:
+            raise Error(404, "not_found")
+        job = dict(job)
+        if job["parent"]:
+            parent = db.execute(
+                "SELECT agent FROM deliveries WHERE id=?", (job["parent"],)
+            ).fetchone()
+            if not parent or not registry.visible(state, actor, parent["agent"]):
+                job["parent"] = None
+        records = []
+        for entry in db.execute(
+            "SELECT * FROM observations WHERE delivery=? ORDER BY rowid", (did,)
+        ):
+            revisions = json.loads(entry["revisions"]) or {}
+            records.append(
+                dict(
+                    at=entry["at"],
+                    outcome=entry["outcome"],
+                    attempt=entry["attempt"],
+                    revisions={
+                        k: v
+                        for k, v in revisions.items()
+                        if k in delivery["subscription_ids"]
+                    },
+                )
+            )
+        incident = db.execute(
+            "SELECT at,reason FROM incidents WHERE delivery=?", (did,)
+        ).fetchone()
+        return dict(
+            **dict(job),
+            delivery_id=did,
+            observations=records,
+            incident=dict(incident) if incident else None,
+        )
     if parts[0] in {"deliveries", "executions"} and len(parts) <= 2:
         items = []
         for row in db.execute("SELECT * FROM deliveries ORDER BY rowid DESC"):
@@ -141,15 +187,20 @@ def history(db, state, config, actor, path, query):
 
 
 def manage(database, config, actor, method, path, query, body, headers):
-    from .mcp import READ_TOOLS, WRITE_TOOLS
+    from .mcp import READ_TOOLS, RECOVERY_TOOLS, WRITE_TOOLS
 
     writer = actor["role"] in {"admin", "chief", "lead"}
+    can_recover = (
+        writer or actor["role"] == "operator" or actor.get("allow_retry") is True
+    )
     if method == "GET" and path == "/capabilities":
         return dict(
             sources=[s for s in config["sources"] if allowed(config, actor, s)],
             destinations=[config["destination_id"]],
-            transports=["http"],
-            permissions=list(READ_TOOLS) + (list(WRITE_TOOLS) if writer else []),
+            transports=["outpost" if "outpost" in config else "http"],
+            permissions=list(READ_TOOLS)
+            + (list(WRITE_TOOLS) if writer else [])
+            + (list(RECOVERY_TOOLS) if can_recover else []),
         )
     if method == "GET" or (
         method == "POST"
@@ -170,11 +221,10 @@ def manage(database, config, actor, method, path, query, body, headers):
 
     action = f"{method} {path}"
     with transaction(database, True) as db:
+        db.execute("SAVEPOINT mutation")
         try:
-            if not writer:
+            if not writer and not (can_recover and path.startswith("/deliveries/")):
                 raise Error(403, "forbidden")
-            if path.endswith("/transfer"):
-                raise Error(501, "unsupported_operation")
             key = headers.get("idempotency-key", "").strip()
             if not 1 <= len(key) <= 200 or query.get("dry_run", "false") not in (
                 "true",
@@ -203,6 +253,7 @@ def manage(database, config, actor, method, path, query, body, headers):
                     rid in state["agents"] and not registry.visible(state, actor, rid)
                 ):
                     raise Error(403, "scope_changed")
+                controls.authorize_replay(db, state, config, actor, path, body)
                 if rid in state["subscriptions"]:
                     registry.handle(
                         state,
@@ -215,12 +266,15 @@ def manage(database, config, actor, method, path, query, body, headers):
                         None,
                     )
             else:
-                result = registry.handle(
-                    state, config, actor, method, path, query, body, revision
-                )
+                args = state, config, actor, method, path, query, body, revision
+                result = controls.handle(db, *args)
+                if result is None:
+                    result = registry.handle(*args)
                 result["dry_run"] = query.get("dry_run") == "true"
                 validate("Mutation", result)
-                if not result["dry_run"]:
+                if result["dry_run"]:
+                    db.execute("ROLLBACK TO mutation")
+                elif not path.startswith("/deliveries/"):
                     db.execute(
                         "UPDATE registry SET version=version+1,data=?",
                         (json.dumps(state),),
@@ -244,6 +298,7 @@ def manage(database, config, actor, method, path, query, body, headers):
             )
             return result
         except Error as exc:
+            db.execute("ROLLBACK TO mutation")
             audit(db, actor, action, exc.code)
             error = exc
     raise error

@@ -18,6 +18,17 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE INDEX IF NOT EXISTS event_deliveries ON deliveries(event_id);
 CREATE TABLE IF NOT EXISTS mutations (
     principal TEXT, key TEXT, fingerprint TEXT, result TEXT, PRIMARY KEY(principal,key));
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, mode TEXT, due REAL, deadline REAL, lease REAL DEFAULT 0,
+    fence INTEGER DEFAULT 0, transport TEXT, ack TEXT, visited TEXT, parent TEXT,
+    original TEXT, reserved TEXT, binding TEXT);
+CREATE INDEX IF NOT EXISTS scheduled ON jobs(due) WHERE due IS NOT NULL;
+CREATE TABLE IF NOT EXISTS observations (
+    delivery TEXT, at REAL, outcome TEXT, attempt INTEGER, revisions TEXT);
+CREATE INDEX IF NOT EXISTS evidence ON observations(delivery);
+CREATE TABLE IF NOT EXISTS incidents (delivery TEXT PRIMARY KEY, at REAL, reason TEXT);
+CREATE INDEX IF NOT EXISTS unevaluated ON events(id) WHERE decision IS NULL;
+CREATE TABLE IF NOT EXISTS evaluations (id TEXT PRIMARY KEY, due REAL, deadline REAL);
 CREATE TABLE IF NOT EXISTS audit (data TEXT);
 """
 

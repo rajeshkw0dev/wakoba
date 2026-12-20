@@ -16,6 +16,7 @@ READ_TOOLS = (
     "list_agents",
     "list_event_types",
     "list_subscriptions",
+    "list_failed_deliveries",
     "trace_event",
     "simulate_event",
 )
@@ -24,11 +25,15 @@ WRITE_TOOLS = (
     "update_agent",
     "set_subscription",
     "remove_subscription",
+    "transfer_subscriptions",
 )
+RECOVERY_TOOLS = ("recover_delivery",)
+_SUPPORTED = READ_TOOLS + WRITE_TOOLS + RECOVERY_TOOLS
 _PAGES = {
     "list_agents": "agents",
     "list_event_types": "event-types",
     "list_subscriptions": "subscriptions",
+    "list_failed_deliveries": "deliveries",
 }
 _CATALOG = Path(__file__).resolve().parents[1] / "contracts/mcp/tools.json"
 _TOOLS = {
@@ -97,11 +102,13 @@ async def _write(client, name, args):
         method, path, body = "POST", "subscriptions", data["subscription"]
         if "subscription_id" in data:
             method, path = "PATCH", "subscriptions/" + data["subscription_id"]
-    else:
-        # Unadvertised transfer requests reach REST for denial and audit only.
-        # Never submit a live transfer, even to a newer server.
-        params["dry_run"] = True
+    elif name == "transfer_subscriptions":
         method, path, body = "POST", "subscriptions/transfer", data
+    elif name == "recover_delivery":
+        path = f"deliveries/{data.pop('delivery_id')}/{data.pop('action')}"
+        method, body = "POST", data
+    else:
+        raise ValueError("unsupported write")
     response = await client.request(
         method, _API + path, json=body, headers=headers, params=params
     )
@@ -112,6 +119,9 @@ async def _invoke(client, name, args):
     if name == "trace_event":
         return await _trace(client, args)
     if name in _PAGES:
+        if name == "list_failed_deliveries":
+            # JSON Schema defaults are descriptive. Never list every delivery.
+            args = {"state": "failed", **args}
         page = (
             (await client.get(_API + _PAGES[name], params=args))
             .raise_for_status()
@@ -143,15 +153,13 @@ def _result(text, data=None):
 
 def make_server(client: httpx.AsyncClient) -> Server:
     """Use a single caller-bound client. REST authorizes every operation independently."""
-    server = Server("wakoba", version="0.1.0")
+    server = Server("wakoba", version="0.2.0")
 
     @server.list_tools()
     async def discover():
         try:
             caps = (await client.get(_API + "capabilities")).raise_for_status().json()
-            return [
-                _TOOLS[n] for n in READ_TOOLS + WRITE_TOOLS if n in caps["permissions"]
-            ]
+            return [_TOOLS[n] for n in _SUPPORTED if n in caps["permissions"]]
         except (httpx.HTTPError, KeyError, ValueError, TypeError):
             raise McpError(
                 types.ErrorData(
@@ -162,7 +170,7 @@ def make_server(client: httpx.AsyncClient) -> Server:
     async def call(request):
         # Validate without echoing invalid arguments or REST responses into model context.
         name, args = request.params.name, request.params.arguments or {}
-        if name not in READ_TOOLS + WRITE_TOOLS + ("transfer_subscriptions",):
+        if name not in _SUPPORTED:
             raise McpError(
                 types.ErrorData(
                     code=types.INVALID_PARAMS, message="Unknown Wakoba tool"
@@ -173,10 +181,6 @@ def make_server(client: httpx.AsyncClient) -> Server:
             return _result("invalid_arguments: Check the tool schema and try again.")
         try:
             result = await _invoke(client, name, args)
-            if name == "transfer_subscriptions":
-                return _result(
-                    "unsupported: Discover available tools before proceeding."
-                )
             if not Draft202012Validator(tool.outputSchema).is_valid(result):
                 return _result("invalid_response: Check the Wakoba server version.")
             return _result(json.dumps(result), result)

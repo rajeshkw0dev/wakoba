@@ -12,6 +12,16 @@ token = os.environ["WAKOBA_RECEIVER_TOKEN"]
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if not self.path.startswith("/wake/") or not hmac.compare_digest(
+            self.headers.get("Authorization", ""), "Bearer " + token
+        ):
+            return self.send_error(403)
+        did = self.path.removeprefix("/wake/")
+        if did not in receipts:
+            return self.send_error(404)
+        self.reply(receipts[did])
+
     def do_POST(self):
         if self.path != "/wake" or not hmac.compare_digest(
             self.headers.get("Authorization", ""), "Bearer " + token
@@ -22,6 +32,10 @@ class Handler(BaseHTTPRequestHandler):
         if did != self.headers["Idempotency-Key"]:
             return self.send_error(400)
         if did not in receipts:
+            if datetime.fromisoformat(body["expires_at"]) <= datetime.now(UTC):
+                return self.reply(
+                    dict(delivery_id=did, state="rejected", accepted=False)
+                )
             receipts[did] = dict(
                 delivery_id=did,
                 receipt_id=uuid4().hex,
@@ -29,10 +43,13 @@ class Handler(BaseHTTPRequestHandler):
                 started_at=datetime.now(UTC).isoformat(),
             )
             print(f"Simulated starts: {len(receipts)}", flush=True)
+        self.reply(receipts[did])
+
+    def reply(self, payload):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(receipts[did]).encode())
+        self.wfile.write(json.dumps(payload).encode())
 
 
 if __name__ == "__main__":

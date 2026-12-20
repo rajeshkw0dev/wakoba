@@ -1,8 +1,11 @@
 """Local single-workspace ASGI service. Only the hooks are intended for ingress."""
 
+import asyncio
 import hmac
 import json
+import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,10 +15,11 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .common import Error, uid, validate
-from .dispatch import admit, dispatch
+from .dispatch import admit, dispatch, sweep
 from .management import manage
 from .routing import ingest
 from .store import initialize, snapshot, transaction
+from .transport import check_transport
 
 
 def check_config(config):
@@ -30,6 +34,9 @@ def check_config(config):
         raise ValueError("Only fixed loopback receiver URLs are supported")
     validate("Id", config["destination_id"])
     secrets = [config["receiver_token"]]
+    check_transport(config)
+    if "outpost" in config:
+        secrets.append(config["outpost"]["token"])
     principals = set()
     for actor in config["actors"]:
         validate("Id", actor["id"])
@@ -110,7 +117,30 @@ def create_app(config, database):
             db.execute(
                 "UPDATE registry SET version=version+1,data=?", (json.dumps(state),)
             )
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        shutdown = asyncio.Event()
+
+        async def worker():
+            while not shutdown.is_set():
+                try:
+                    await run_in_threadpool(sweep, database, config)
+                except Exception:
+                    logging.getLogger(__name__).exception("Delivery sweep failed")
+                try:
+                    await asyncio.wait_for(shutdown.wait(), timeout=3)
+                except TimeoutError:
+                    pass
+
+        task = asyncio.create_task(worker())
+        try:
+            yield
+        finally:
+            shutdown.set()
+            await task
+
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
 
     @app.exception_handler(Error)
     async def failure(request, exc):
@@ -187,5 +217,7 @@ def factory():
         source["secret"] = os.environ[source.pop("secret_env")]
         if source["provider"] == "github":
             source["token"] = os.environ[source.pop("token_env")]
+    if "outpost" in cfg:
+        cfg["outpost"]["token"] = os.environ[cfg["outpost"].pop("token_env")]
     cfg["receiver_token"] = os.environ[cfg.pop("receiver_token_env")]
     return create_app(cfg, os.environ.get("WAKOBA_DB", "wakoba.db"))

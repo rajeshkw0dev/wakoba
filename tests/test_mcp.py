@@ -9,7 +9,7 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from wakoba.mcp import READ_TOOLS, WRITE_TOOLS, make_server
+from wakoba.mcp import READ_TOOLS, RECOVERY_TOOLS, WRITE_TOOLS, make_server
 
 
 def example(name):
@@ -69,7 +69,8 @@ def test_scoped_discovery_denied_transfer_and_redaction():
             len(attempts) == 1
             and attempts[0].url.path == "/api/v1/subscriptions/transfer"
         )
-        assert attempts[0].url.params["dry_run"] == "true"
+        # Forward the exact operation so REST can deny and audit the attempted write.
+        assert attempts[0].url.params["dry_run"] == "false"
         invalid = await session.call_tool("list_agents", {"role": "private-detail"})
         assert invalid.isError and "private-detail" not in invalid.content[0].text
         with pytest.raises(McpError, match="Unknown Wakoba tool"):
@@ -166,5 +167,131 @@ def test_simulation_and_guarded_edits():
         assert requests[0].headers["If-Match"] == '"7"'
         assert requests[0].headers["Idempotency-Key"] == "preview-7"
         assert json.loads(requests[0].content) == {"enabled": False}
+
+    exercise(respond, check)
+
+
+def test_failure_pages_are_filtered_and_redacted():
+    requests = []
+
+    def respond(req):
+        if req.url.path == "/api/v1/capabilities":
+            return httpx.Response(200, json={"permissions": list(READ_TOOLS)})
+        requests.append(req)
+        assert req.method == "GET" and req.url.path == "/api/v1/deliveries"
+        delivery = dict(
+            example("delivery"),
+            state=req.url.params["state"],
+            receipt_id="private-receipt",
+            execution_id=None,
+        )
+        return httpx.Response(200, json={"items": [delivery], "next_cursor": "next"})
+
+    async def check(session):
+        for args, state in [
+            ({}, "failed"),
+            (
+                {
+                    "state": "dead_lettered",
+                    "agent_id": "ash",
+                    "cursor": "p2",
+                    "limit": 2,
+                },
+                "dead_lettered",
+            ),
+        ]:
+            page = await session.call_tool("list_failed_deliveries", args)
+            assert not page.isError
+            assert dict(requests[-1].url.params) == {
+                "state": state,
+                **{k: str(v) for k, v in args.items()},
+            }
+            assert page.structuredContent["items"][0]["state"] == state
+            assert page.structuredContent["next_cursor"] == "next"
+            assert "private-receipt" not in page.content[0].text
+        invalid = await session.call_tool(
+            "list_failed_deliveries", {"state": "started"}
+        )
+        assert invalid.isError and len(requests) == 2
+
+    exercise(respond, check)
+
+
+def test_transfer_and_recovery_use_exact_preconditions():
+    requests = []
+    active = READ_TOOLS + WRITE_TOOLS + RECOVERY_TOOLS
+
+    def respond(req):
+        if req.url.path == "/api/v1/capabilities":
+            return httpx.Response(200, json={"permissions": list(active)})
+        requests.append(req)
+        return httpx.Response(
+            200,
+            json={
+                "dry_run": req.url.params["dry_run"] == "true",
+                "resource_id": "delivery",
+                "revision": 4,
+                "affected": 1,
+                "conflicts": [],
+                "warnings": [],
+            },
+        )
+
+    async def check(session):
+        assert {t.name for t in (await session.list_tools()).tools} == set(active)
+        guard = {"expected_revision": 3, "reason": "owner paused"}
+        transfer = {
+            "from_agent_id": "ash",
+            "to_agent_id": "bo",
+            "subscription_ids": ["sub_ci"],
+            "include_unstarted_deliveries": True,
+        }
+        for dry in [True, False]:
+            key = f"transfer-{dry}"
+            result = await session.call_tool(
+                "transfer_subscriptions",
+                {**guard, **transfer, "dry_run": dry, "idempotency_key": key},
+            )
+            assert result.structuredContent["dry_run"] is dry
+            request = requests[-1]
+            assert (
+                request.method == "POST"
+                and request.url.path == "/api/v1/subscriptions/transfer"
+            )
+            assert (
+                request.headers["If-Match"] == '"3"'
+                and request.headers["Idempotency-Key"] == key
+            )
+            assert json.loads(request.content) == {**transfer, "reason": "owner paused"}
+        for action in ["retry", "cancel", "reroute"]:
+            target = {"agent_id": "bo"} if action == "reroute" else {}
+            args = {
+                **guard,
+                **target,
+                "dry_run": False,
+                "action": action,
+                "delivery_id": "del_42",
+                "idempotency_key": action,
+            }
+            result = await session.call_tool("recover_delivery", args)
+            assert not result.isError
+            request = requests[-1]
+            assert (
+                request.method == "POST"
+                and request.url.path == f"/api/v1/deliveries/del_42/{action}"
+            )
+            assert (
+                request.headers["If-Match"] == '"3"'
+                and request.headers["Idempotency-Key"] == action
+            )
+            assert request.url.params["dry_run"] == "false"
+            assert json.loads(request.content) == {**target, "reason": "owner paused"}
+            if target:
+                del args["agent_id"]
+            else:
+                args["agent_id"] = "unexpected"
+            invalid = await session.call_tool("recover_delivery", args)
+            assert invalid.isError
+        assert len(requests) == 5
 
     exercise(respond, check)
