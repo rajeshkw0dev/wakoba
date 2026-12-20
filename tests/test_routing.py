@@ -286,3 +286,69 @@ def test_repo_binding_and_owner_evidence(state, github):
     assert decide(state, event)["decision"] == "blocked"
     pr["base"]["repo"] = dict(REPO, id=999)
     assert decide(state, event)["reason"] == "repository_changed"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("pull_request_author", "agt_bo"),
+        ("pull_request_assignee", "agt_maker"),
+        ("pull_request_owner", "agt_maker"),
+    ],
+)
+def test_ci_owner_strategy(state, github, mode, expected):
+    rule = state["subscriptions"]["sub_ci"]
+    rule["recipient"] = {"resolve": mode}
+    pr = github["pulls/42"]
+    pr["user"] = {"id": 10002}
+    assert decide(state, signed())["agent_ids"] == [expected]
+    pr["assignees"] = []
+    assert decide(state, signed())["agent_ids"] == [
+        "agt_lead" if mode == "pull_request_assignee" else "agt_bo"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected", "reason"),
+    [
+        (["priority:high", "team.BO/ci"], ["agt_bo"], "matched"),
+        (["team.example-ash/ci"], ["agt_maker"], "matched"),
+        (["teamXbo/ci"], ["agt_lead"], "owner_unmapped"),
+        (["team.bo/ci-more"], ["agt_lead"], "owner_unmapped"),
+        ([], ["agt_lead"], "owner_unmapped"),
+        (["team.bo/ci", "team.unknown/ci"], ["agt_lead"], "owner_ambiguous"),
+        (["team.ash/ci", "team.bo/ci"], ["agt_lead"], "owner_ambiguous"),
+    ],
+)
+def test_ci_label_exact_verified_owner(state, github, labels, expected, reason):
+    rule = state["subscriptions"]["sub_ci"]
+    rule["recipient"] = {
+        "resolve": "pull_request_label",
+        "label_pattern": "team.{name}/ci",
+    }
+    github["pulls/42"]["labels"] = [{"name": label} for label in labels]
+    result = decide(state, signed())
+    assert result["agent_ids"] == expected and result["reason"] == reason
+
+
+def test_ci_label_missing_evidence_and_scope(state, github):
+    rule = state["subscriptions"]["sub_ci"]
+    rule["recipient"] = {
+        "resolve": "pull_request_label",
+        "label_pattern": "owner:{name}",
+    }
+    rule["delivery"]["fallback"] = "none"
+    pr = github["pulls/42"]
+    for labels in (None, {}, [{}], [{"name": False}]):
+        pr["labels"] = labels
+        assert decide(state, signed())["reason"] == "provider_unavailable"
+    pr["labels"] = [{"name": "owner:bo"}]
+    bo = state["agents"]["agt_bo"]
+    bo["identities"][0]["verified"] = False
+    assert decide(state, signed())["decision"] == "blocked"
+    bo["identities"][0]["verified"] = True
+    bo["groups"] = ["another"]
+    assert decide(state, signed())["decision"] == "blocked"
+    pr["labels"].append({"name": "owner:ash"})
+    result = decide(state, signed())
+    assert result["reason"] == "owner_ambiguous" and not result["agent_ids"]

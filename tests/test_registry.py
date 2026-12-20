@@ -216,3 +216,25 @@ def test_only_admin_can_grant_unapproved_group_memberships(call):
         call(
             "PATCH", "/agents/" + record["resource_id"], {"groups": ["other"]}, 1, chief
         )
+
+
+@pytest.mark.parametrize(
+    "recipient",
+    [
+        {"resolve": "pull_request_label"},
+        *[
+            {"resolve": "pull_request_label", "label_pattern": p}
+            for p in (
+                "owner:",
+                "{name}/{name}",
+                "owner:{id}",
+                "x\n{name}",
+                "x" * 100 + "{name}",
+            )
+        ],
+        {"resolve": "pull_request_author", "label_pattern": "owner:{name}"},
+    ],
+)
+def test_invalid_owner_config(call, recipient):
+    with pytest.raises(Error, match="invalid_input"):
+        call("POST", "/subscriptions", dict(RULE, recipient=recipient))

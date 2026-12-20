@@ -218,8 +218,28 @@
                       "type": "object",
                       "properties": {
                         "resolve": {
+                          "const": "pull_request_label"
+                        },
+                        "label_pattern": {
                           "type": "string",
-                          "enum": ["team_lead", "pull_request_owner", "issue_assignee", "mentioned_agents", "event_owner"]
+                          "minLength": 7,
+                          "maxLength": 100,
+                          "pattern": "^[^{}\\r\\n]*\\{name\\}[^{}\\r\\n]*$",
+                          "description": "Literal label template with one {name} matching a verified GitHub username or alias."
+                        }
+                      },
+                      "required": [
+                        "resolve",
+                        "label_pattern"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "resolve": {
+                          "type": "string",
+                          "enum": ["team_lead", "pull_request_owner", "pull_request_author", "pull_request_assignee", "issue_assignee", "mentioned_agents", "event_owner"]
                         }
                       },
                       "required": ["resolve"],
@@ -722,8 +742,28 @@
                     "type": "object",
                     "properties": {
                       "resolve": {
+                        "const": "pull_request_label"
+                      },
+                      "label_pattern": {
                         "type": "string",
-                        "enum": ["team_lead", "pull_request_owner", "issue_assignee", "mentioned_agents", "event_owner"]
+                        "minLength": 7,
+                        "maxLength": 100,
+                        "pattern": "^[^{}\\r\\n]*\\{name\\}[^{}\\r\\n]*$",
+                        "description": "Literal label template with one {name} matching a verified GitHub username or alias."
+                      }
+                    },
+                    "required": [
+                      "resolve",
+                      "label_pattern"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "resolve": {
+                        "type": "string",
+                        "enum": ["team_lead", "pull_request_owner", "pull_request_author", "pull_request_assignee", "issue_assignee", "mentioned_agents", "event_owner"]
                       }
                     },
                     "required": ["resolve"],

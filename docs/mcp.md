@@ -47,6 +47,29 @@ Use a cursor only with its original query and principal. A null `next_cursor` en
 
 These are [`tools/call`](https://modelcontextprotocol.io/specification/latest/server/tools) parameter objects. The transport envelope, request metadata and authentication are omitted.
 
+### Choose a CI owner
+
+Use `list_event_types` to discover the CI resolvers. Use `list_subscriptions` to find the existing rule and revision. Edit that rule in place because overlapping subscriptions can select different people. For example, preview this `set_subscription` call.
+
+```json
+{
+  "subscription_id": "sub_ci",
+  "expected_revision": 3,
+  "dry_run": true,
+  "idempotency_key": "preview-owner-3",
+  "subscription": {
+    "recipient": {"resolve": "pull_request_label", "label_pattern": "owner/{name}"},
+    "delivery": {"fallback": "team_lead", "acknowledgement": "execution_started"}
+  }
+}
+```
+
+Apply with `dry_run` false, the same expected revision and a fresh key. Read the rule back and run `simulate_event` before enabling a new subscription. Change the entire recipient to `{"resolve":"pull_request_author"}`, `{"resolve":"pull_request_assignee"}` or the original `{"resolve":"pull_request_owner"}` to switch strategies.
+
+The template contains exactly one `{name}` and at least one literal character. Matching covers the whole label, ignores case and uses no regular expressions. For example, `owner/ash` matches verified alias `ash`. Restrict who can edit repository labels before relying on them. Display names and unverified identities cannot grant ownership.
+
+A missing or unmapped owner follows the delivery fallback. Multiple matching labels or assignees under an explicit strategy block assignment and only send a diagnostic when `team_lead` is selected. Missing provider evidence blocks routing for retry. Each evaluation reads the live PR, including before dispatch.
+
 ### Explain a missed CI handoff
 
 ```json
