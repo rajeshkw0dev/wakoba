@@ -8,7 +8,13 @@ from uuid import uuid4
 
 import httpx
 
-with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False) as client:
+
+def demo(url):
+    with httpx.Client(base_url=url, trust_env=False) as client:
+        return _exercise(client)
+
+
+def _exercise(client):
     auth = {"Authorization": "Bearer " + os.environ["WAKOBA_TOKEN"]}
 
     for _ in range(100):
@@ -69,6 +75,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False) as client:
         headers=auth,
     )
     print("Preview", preview.raise_for_status().json())
+    original = None
     for duplicate in (False, True):
         receipt = (
             client.post(
@@ -79,7 +86,11 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False) as client:
             .raise_for_status()
             .json()
         )
-        assert receipt["duplicate"] is duplicate
+        if receipt["duplicate"] is not duplicate or (
+            duplicate and receipt["receipt_id"] != original
+        ):
+            raise RuntimeError("Expected a shared receipt on redelivery")
+        original = receipt["receipt_id"]
     for _ in range(50):
         response = client.get(
             "/api/v1/events/" + receipt["receipt_id"] + "/trace", headers=auth
@@ -88,7 +99,11 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False) as client:
             d["state"] == "started" for d in response.json()["deliveries"]
         ):
             print(json.dumps(response.json(), indent=2))
-            break
+            return response.json()
         time.sleep(0.1)
     else:
         raise SystemExit("No confirmed start within five seconds")
+
+
+if __name__ == "__main__":
+    demo("http://127.0.0.1:8000")

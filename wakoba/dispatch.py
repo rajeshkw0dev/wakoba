@@ -5,18 +5,64 @@ import json
 
 import httpx
 
-from . import migration, recovery, routing
+from . import alerts, migration, recovery, routing
 from .common import Error, now, uid, validate
 from .store import snapshot, transaction
+
+
+def _fingerprint(event):
+    meaningful = {k: v for k, v in event.items() if k != "time"}
+    return hashlib.sha256(json.dumps(meaningful, sort_keys=True).encode()).hexdigest()
+
+
+def admit_alerts(database, source_id, events, config):
+    with transaction(database, True) as db:
+        mode = migration.owner(db, source_id, "grafana")
+        if mode == "shadow":
+            version, state = snapshot(db)
+            return [
+                migration.shadow_alert(
+                    db, config, source_id, event, _fingerprint(event), version, state
+                )
+                for event in events
+            ]
+        if mode != "direct":
+            raise Error(409, "unsupported_boundary")
+        results = []
+        for event in events:
+            identity = source_id, event["source"], event["id"]
+            eid, duplicate = _admit_live(
+                db, source_id, event, identity, _fingerprint(event)
+            )
+            if not duplicate:
+                reason = alerts.transition(
+                    db,
+                    source_id,
+                    event,
+                    config["sources"][source_id].get("quiet_seconds", 0),
+                )
+                if reason:
+                    decision = dict(
+                        decision="ignore",
+                        reason=reason,
+                        agent_ids=[],
+                        subscription_ids=[],
+                        subscription_revisions={},
+                        initial_agent_ids=[],
+                    )
+                    db.execute(
+                        "UPDATE events SET decision=? WHERE id=?",
+                        (json.dumps(decision), eid),
+                    )
+                    db.execute("DELETE FROM evaluations WHERE id=?", (eid,))
+            results.append((eid, duplicate))
+        return results
 
 
 def admit(database, source_id, event, config=None):
     validate("event", event)
     identity = source_id, event["source"], event["id"]
-    meaningful = {k: v for k, v in event.items() if k != "time"}
-    fingerprint = hashlib.sha256(
-        json.dumps(meaningful, sort_keys=True).encode()
-    ).hexdigest()
+    fingerprint = _fingerprint(event)
     with transaction(database, True) as db:
         kind = migration.family(event)
         mode = migration.owner(db, source_id, kind)
@@ -227,6 +273,10 @@ def process(database, config, did):
                 recovery.persist(
                     db, d, "ready", min(job["deadline"], recovery.clock() + 15)
                 )
+                return
+            if alerts.superseded(db, job["source"], event):
+                d.update(state="superseded", reason="incident_superseded")
+                recovery.persist(db, d, "done", None)
                 return
             if not revalidate(db, job, state, config, d, decision, rules):
                 return

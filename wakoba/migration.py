@@ -4,12 +4,14 @@ import hashlib
 import json
 import re
 
-from . import comparison, recovery, routing
+from . import alerts, comparison, recovery, routing
 from .common import Error, now, uid, validate
 from .store import audit, snapshot, transaction
 
 
 def family(event):
+    if event["type"] in alerts.TYPES:
+        return "grafana"
     if event["type"] in routing.MENTIONS:
         return "mentions"
     if event["type"] == routing.CI or (
@@ -79,26 +81,55 @@ def shadow(database, config, source, event, fingerprint, mode):
         prior = _prior(db, scope, event, version, fingerprint)
         if prior:
             return prior
-        # Replace a transient provider error only after a successful recheck.
-        db.execute(
-            "DELETE FROM shadow WHERE source=? AND family=? AND version=? AND incoming=?",
-            (*scope, version, event["id"]),
+        return _record(db, scope, version, event, fingerprint, projection)
+
+
+def shadow_alert(db, config, source, event, fingerprint, version, state):
+    """Grafana uses local registry evidence only, so the whole group can commit together."""
+    from .dispatch import evaluate
+
+    scope = source, "grafana"
+    prior = _prior(db, scope, event, version, fingerprint)
+    if prior:
+        return prior
+    rules = {}
+    decision = evaluate(state, config, source, event, recipient_rules=rules)
+    projection = comparison.project(state, event, decision, rules)
+    reason = alerts.transition(
+        db,
+        source,
+        event,
+        config["sources"][source].get("quiet_seconds", 0),
+        f"shadow:{version}",
+    )
+    if reason:
+        projection.update(
+            decision="ignore", reason=reason, recipients=[], acknowledgements={}
         )
-        receipt = uid("shadow")
-        db.execute(
-            "INSERT INTO shadow VALUES (?,?,?,?,?,?,?,?,?)",
-            (
-                *scope,
-                version,
-                event["id"],
-                fingerprint,
-                receipt,
-                projection["action"],
-                json.dumps(projection),
-                now(),
-            ),
-        )
-        return receipt, False
+    return _record(db, scope, version, event, fingerprint, projection)
+
+
+def _record(db, scope, version, event, fingerprint, projection):
+    # Replace a transient provider error only after a successful recheck.
+    db.execute(
+        "DELETE FROM shadow WHERE source=? AND family=? AND version=? AND incoming=?",
+        (*scope, version, event["id"]),
+    )
+    receipt = uid("shadow")
+    db.execute(
+        "INSERT INTO shadow VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            *scope,
+            version,
+            event["id"],
+            fingerprint,
+            receipt,
+            projection["action"],
+            json.dumps(projection),
+            now(),
+        ),
+    )
+    return receipt, False
 
 
 def _prior(db, scope, event, version, fingerprint):

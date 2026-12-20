@@ -1,6 +1,6 @@
 # Wakoba architecture
 
-**Status — proposed.** This document defines a design. The repository does not yet ship a service.
+The [compatibility matrix](compatibility.md) lists the parts of this design shipped in the local preview.
 
 Wakoba selects who should receive an event, records why, and follows the handoff until the destination provides the required evidence. The receiving runtime owns the agent's work. For example, Wakoba can establish that an engineer started a run for a failing build. Only the engineering workflow can determine whether the fix is correct.
 

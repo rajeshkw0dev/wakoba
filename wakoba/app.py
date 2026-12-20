@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .common import Error, uid, validate
-from .dispatch import admit, dispatch, sweep
+from .dispatch import admit, admit_alerts, dispatch, sweep
 from .management import manage
 from .routing import ingest
 from .store import initialize, snapshot, transaction
@@ -23,6 +23,8 @@ from .transport import check_transport
 
 
 def check_config(config):
+    if "agent_relay" in config or config.get("transport") == "agent_relay":
+        raise ValueError("Agent Relay is not supported")
     target = urlsplit(config["receiver"])
     if (
         target.scheme != "http"
@@ -81,6 +83,15 @@ def check_config(config):
                 or not source["token"]
             ):
                 raise ValueError("Missing GitHub trust configuration")
+        elif source["provider"] == "grafana":
+            quiet = source.get("quiet_seconds", 0)
+            if type(quiet) is not int or not 0 <= quiet <= 86400:
+                raise ValueError("Invalid Grafana quiet period")
+            if (
+                not isinstance(source.get("origin"), str)
+                or not urlsplit(source["origin"]).scheme
+            ):
+                raise ValueError("Missing Grafana origin URI")
         elif source["provider"] != "generic" or not source.get("origin"):
             raise ValueError("Invalid source")
     if any(source.get("token") in secrets for source in config["sources"].values()):
@@ -179,6 +190,19 @@ def create_app(config, database):
         if not source:
             raise Error(404, "not_found")
         event = ingest(provider, source, request.headers, await read_body(request))
+        if provider == "grafana":
+            rows = await run_in_threadpool(
+                admit_alerts, database, source_id, event, config
+            )
+            receipts = []
+            for eid, duplicate in rows:
+                if not duplicate and not eid.startswith("shadow_"):
+                    tasks.add_task(dispatch, database, config, eid)
+                receipts.append(dict(receipt_id=eid, duplicate=duplicate))
+            return JSONResponse(
+                dict(receipts=receipts),
+                status_code=200 if all(r["duplicate"] for r in receipts) else 202,
+            )
         eid, duplicate = await run_in_threadpool(
             admit, database, source_id, event, config
         )

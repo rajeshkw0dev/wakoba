@@ -70,6 +70,7 @@ Create [the CI rule](../examples/github-engineering-team/subscription.json) thro
 
 - Only leading addresses like `@ash @bo please review` qualify. The receiver gets the comment ID and request hash. Retrieve and verify the current text separately before acting on untrusted content.
 - CI requires one associated PR. The default owner resolver uses the sole assignee, then the author if unassigned. Multiple assignees produce one advisory for the configured lead. Chief can [select an explicit ownership rule](mcp.md#choose-a-ci-owner) per subscription. Treat `owner_ambiguous` as a diagnostic. GitHub lookup failures or incomplete evidence block delivery.
+- [Grafana sources](grafana.md) accept authenticated default webhooks and track firing and resolution phases independently.
 - Generic sources accept only `generic.event` with the configured origin and a separate bearer token at `/hooks/generic/{source_id}`. Use opaque identifiers and never include secrets. The database retains normalized events including generic data. The trace omits generic data and raw GitHub comment text.
 
 ## Management and evidence

@@ -4,7 +4,7 @@
 
 Wakoba is a self-hosted event router for AI agents. It answers three questions about an incoming event. Does anyone need to act? Who owns the work now? Did their runtime actually start it?
 
-**v0.4 local preview.** [Run the quickstart](docs/local.md) to send a synthetic event twice and observe one runtime start. This checkout includes a SQLite service, GitHub and generic ingress, a loopback HTTP receiver and a scoped MCP adapter. See [restart recovery and optional Outpost delivery](docs/recovery.md).
+**v0.5 local preview.** [Run the quickstart](docs/quickstart.md) to send a synthetic event twice and observe one runtime start. This checkout includes a SQLite service, GitHub, [Grafana](docs/grafana.md) and generic ingress, a loopback HTTP receiver and a scoped MCP adapter. See [restart recovery and optional Outpost delivery](docs/recovery.md).
 
 Adopting Wakoba alongside another router? Start with the [shadow migration checklist](docs/migration.md) and [disposable comparison report](docs/pilot.md).
 
@@ -29,7 +29,7 @@ Wakoba checks the current head and owner before waking anyone. An obsolete resul
 | How would I integrate it? | [OpenAPI](contracts/openapi.yaml) · [Schemas and examples](contracts/README.md) |
 | How would an assistant operate it? | [MCP guide](docs/mcp.md) · [Tool definitions](contracts/mcp/tools.json) |
 
-The local preview runs as one service with SQLite and direct HTTP delivery. Outpost is an optional transport. The [Rerun adapter](docs/rerun.md) targets v0.40.1 on loopback. Agent Relay remains a candidate integration. Wakoba does not require a language model to make routing decisions. Agent conversations, task execution, code review and release decisions stay with their existing systems.
+The local preview runs as one service with SQLite and direct HTTP delivery. Outpost is an optional transport. The [Rerun adapter](docs/rerun.md) targets v0.40.1 on loopback. The [compatibility matrix](docs/compatibility.md) explains supported integrations and the [Agent Relay deferral](docs/agent-relay.md). Wakoba does not require a language model to make routing decisions. Agent conversations, task execution, code review and release decisions stay with their existing systems.
 
 ## Proposed milestones
 
@@ -37,7 +37,7 @@ The local preview runs as one service with SQLite and direct HTTP delivery. Outp
 - **0.1 — Core.** GitHub and generic input, agent registry, subscriptions, HTTP delivery, REST and MCP. Start with simulation and a disposable destination.
 - **0.2 — Recovery.** Exercise restart recovery, bounded retries, fallbacks and optional Outpost transport.
 - **0.3–0.4 — Runtime integration.** Validate Rerun receipts and lifecycle reconciliation in shadow mode before a gradual cutover.
-- **0.5 and beyond.** Evaluate Grafana and Agent Relay adapters, independent installations and compatibility guarantees before 1.0.
+- **0.5 — Independent installs.** Verify standalone operation, support Grafana and evaluate Agent Relay.
 
 These are planning targets. A proposed endpoint or scenario is not a claim that it works today.
 

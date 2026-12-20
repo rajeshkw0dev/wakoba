@@ -701,7 +701,7 @@ paths:
       operationId: ingestGrafana
       summary: Accept Grafana events after authentication
       description: >-
-        Validate source binding and payload before admission. Persist before returning 202. Suppressed redeliveries return the prior receipt without waking an agent.
+        Validate a complete default Grafana webhook. Return one receipt per distinct alert in input order. Return 200 when all phases were already recorded.
       security: [{ sourceToken: [] }]
       parameters:
         - { $ref: '#/components/parameters/HookSourceId' }
@@ -710,8 +710,8 @@ paths:
         content:
           application/json: { schema: { $ref: '#/components/schemas/ProviderPayload' } }
       responses:
-        '202': { $ref: '#/components/responses/Ingest' }
-        '200': { $ref: '#/components/responses/Duplicate' }
+        '202': { $ref: '#/components/responses/AlertGroup' }
+        '200': { $ref: '#/components/responses/AlertGroup' }
         default: { $ref: '#/components/responses/Error' }
   /hooks/generic/{source_id}:
     post:
@@ -780,6 +780,10 @@ components:
       description: Scoped mutation result or preview. A null revision means no resulting resource revision.
       content:
         application/json: { schema: { $ref: '#/components/schemas/Mutation' } }
+    AlertGroup:
+      description: Receipts for the authenticated group
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/AlertReceipts' } }
     Ingest:
       description: Source event durably accepted for evaluation. No execution implied.
       content:
@@ -930,6 +934,14 @@ components:
       type: object
       description: Provider-native JSON. The source adapter validates its event-specific schema.
       minProperties: 1
+    AlertReceipts:
+      type: object
+      required: [receipts]
+      properties:
+        receipts:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/IngestReceipt' }
     IngestReceipt:
       type: object
       required: [receipt_id, duplicate]
