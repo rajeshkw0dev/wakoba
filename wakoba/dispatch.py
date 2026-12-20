@@ -182,7 +182,17 @@ def process(database, config, did):
             recovery.stop(db, d, "transport_changed")
             return
     if job["mode"] == "lookup":
-        evidence = transport.lookup(config, did)
+        if "rerun" in config:
+            from . import rerun
+
+            external = state["agents"][d["agent_id"]]["external_id"]
+            evidence = (
+                rerun.lookup(config, external, job["reserved"])
+                if job["reserved"]
+                else {"state": "unknown"}
+            )
+        else:
+            evidence = transport.lookup(config, did)
     else:
         event = json.loads(job["event"])
         rules = {}
@@ -279,7 +289,7 @@ def revalidate(db, job, state, config, d, decision, rules):
                 d.update(state="superseded", reason="fallback_changed")
                 recovery.persist(db, d, "done", None)
                 return False
-    if routing._ineligible(agent):
+    if routing._ineligible(agent, config):
         recovery.fallback(db, config, d, "agent_unavailable")
         return False
     return True

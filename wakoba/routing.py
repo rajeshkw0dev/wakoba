@@ -347,11 +347,13 @@ def _resolve(resolver, members, lead, owners, data):
     return targets, None
 
 
-def _ineligible(agent):
+def _ineligible(agent, config):
     if not agent:
         return "owner_unmapped"
     if agent["state"] != "enabled":
         return f"owner_{agent['state']}"
+    if agent["availability"] == "busy" and "rerun" in config:
+        return None  # An enabled Rerun coworker can queue another trigger.
     if agent["availability"] != "available":
         return f"owner_{agent['availability']}"
     return None
@@ -439,7 +441,7 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
             targets = {lead}
             reasons.add(diagnostic)
         for target in targets:
-            if reason := _ineligible(members.get(target)):
+            if reason := _ineligible(members.get(target), config):
                 if diagnostic or policy["fallback"] == "none":
                     return result("blocked", diagnostic or reason)
                 target = (
@@ -447,7 +449,7 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
                     if policy["fallback"] == "team_lead"
                     else policy["fallback_agent_id"]
                 )
-                if _ineligible(members.get(target)):
+                if _ineligible(members.get(target), config):
                     return result("blocked", "fallback_unavailable")
                 reasons.add(reason)
             if recipient_rules is not None:

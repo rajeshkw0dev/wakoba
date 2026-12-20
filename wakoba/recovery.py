@@ -28,6 +28,8 @@ def binding(config):
         broker.get("tenant_id"),
         broker.get("destination_id"),
     ]
+    if "rerun" in config:
+        endpoints.extend(["rerun", config["rerun"]["slug"]])
     return hashlib.sha256(json.dumps(endpoints).encode()).hexdigest()
 
 

@@ -13,6 +13,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import McpError
 
 READ_TOOLS = (
+    "router_overview",
     "list_agents",
     "list_event_types",
     "list_subscriptions",
@@ -28,7 +29,8 @@ WRITE_TOOLS = (
     "transfer_subscriptions",
 )
 RECOVERY_TOOLS = ("recover_delivery",)
-_SUPPORTED = READ_TOOLS + WRITE_TOOLS + RECOVERY_TOOLS
+ADMIN_TOOLS = ("reconcile_agents",)
+_SUPPORTED = READ_TOOLS + WRITE_TOOLS + RECOVERY_TOOLS + ADMIN_TOOLS
 _PAGES = {
     "list_agents": "agents",
     "list_event_types": "event-types",
@@ -86,6 +88,8 @@ async def _write(client, name, args):
     params = {"dry_run": data.pop("dry_run")}
     if name == "register_agent":
         method, path, body = "POST", "agents", data["agent"]
+    elif name == "reconcile_agents":
+        method, path, body = "POST", "agents/reconcile", data
     elif name == "update_agent":
         path = "agents/" + data["agent_id"]
         if data["action"] == "edit":
@@ -115,23 +119,32 @@ async def _write(client, name, args):
     return response.raise_for_status().json()
 
 
+async def _page(client, path, args, schema):
+    page = (await client.get(_API + path, params=args)).raise_for_status().json()
+    item = schema["properties"]["items"]["items"]
+    return {
+        "items": [_project(row, item) for row in page["items"]],
+        "next_cursor": page["next_cursor"],
+    }
+
+
 async def _invoke(client, name, args):
     if name == "trace_event":
         return await _trace(client, args)
+    if name == "router_overview":
+        health = (await client.get(_API + "health")).raise_for_status().json()
+        schema = _TOOLS[name].outputSchema
+        return {
+            **_project(health, schema),
+            "destinations": await _page(
+                client, "destinations", args, schema["properties"]["destinations"]
+            ),
+        }
     if name in _PAGES:
         if name == "list_failed_deliveries":
             # JSON Schema defaults are descriptive. Never list every delivery.
             args = {"state": "failed", **args}
-        page = (
-            (await client.get(_API + _PAGES[name], params=args))
-            .raise_for_status()
-            .json()
-        )
-        schema = _TOOLS[name].outputSchema["properties"]["items"]["items"]
-        return {
-            "items": [_project(row, schema) for row in page["items"]],
-            "next_cursor": page["next_cursor"],
-        }
+        return await _page(client, _PAGES[name], args, _TOOLS[name].outputSchema)
     if name == "simulate_event":
         return (
             (await client.post(_API + "subscriptions/simulate", json=args))
@@ -153,7 +166,7 @@ def _result(text, data=None):
 
 def make_server(client: httpx.AsyncClient) -> Server:
     """Use a single caller-bound client. REST authorizes every operation independently."""
-    server = Server("wakoba", version="0.2.0")
+    server = Server("wakoba", version="0.3.0")
 
     @server.list_tools()
     async def discover():
