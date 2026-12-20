@@ -7,6 +7,7 @@ import re
 
 import httpx
 
+from . import alerts
 from .common import Error, now, validate
 
 CI = "github.ci.completed"
@@ -58,6 +59,8 @@ _PR_RESOLVERS = (
 
 def event_types(provider):
     static = ["agent", "group", "team_lead"]
+    if provider == "grafana":
+        return {kind: {"filters": [], "resolvers": static} for kind in alerts.TYPES}
     if provider == "generic":
         return {GENERIC: {"filters": [], "resolvers": static}}
     if provider != "github":
@@ -176,7 +179,7 @@ def ingest(provider, source, headers, raw):
     if (
         provider != source["provider"]
         or not source.get("secret")
-        or provider not in {"github", "generic"}
+        or provider not in {"github", "generic", "grafana"}
     ):
         raise Error(403, "source_forbidden")
     if provider == "github":
@@ -189,6 +192,10 @@ def ingest(provider, source, headers, raw):
         header = "authorization"
     if not hmac.compare_digest(headers.get(header, "").encode(), expected.encode()):
         raise Error(401, "authentication_failed")
+    if provider == "grafana":
+        from .grafana import parse
+
+        return parse(raw, source["origin"])
     try:
         payload = json.loads(raw.decode("utf-8"))
         # Reject non-finite numbers and lone surrogates before persistence or delivery.
@@ -413,7 +420,9 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
             raise Error(403, "source_mismatch")
         if "sender_id" in data and data["sender_id"] not in source["senders"]:
             raise Error(403, "sender_forbidden")
-    elif event["source"] != source["origin"] or typ != GENERIC:
+    elif event["source"] != source["origin"] or typ not in event_types(
+        source["provider"]
+    ):
         raise Error(403, "source_mismatch")
     if typ not in event_types(source["provider"]):
         reason = data.get("ignored")

@@ -52,7 +52,10 @@ def main(argv=None):
     for name in ("rows", "plan", "activate", "rollback"):
         cmd = commands.add_parser(name)
         cmd.add_argument("source")
-        cmd.add_argument("family", choices=["ci", "mentions", "generic"])
+        families = ["ci", "mentions", "generic"]
+        if name == "rows":
+            families.append("grafana")
+        cmd.add_argument("family", choices=families)
         if name in ("plan", "activate"):
             cmd.add_argument("baseline")
             cmd.add_argument("handoff")

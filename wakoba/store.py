@@ -7,6 +7,10 @@ from contextlib import contextmanager
 from .common import now, uid
 
 DDL = """
+CREATE TABLE IF NOT EXISTS alert_state (
+    source TEXT, scope TEXT, org TEXT, fingerprint TEXT, started TEXT,
+    resolved INTEGER, quiet_until REAL, muted TEXT,
+    PRIMARY KEY(source,scope,org,fingerprint));
 CREATE TABLE IF NOT EXISTS migration (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 CREATE TABLE IF NOT EXISTS shadow (
     source TEXT, family TEXT, version INTEGER, incoming TEXT, fingerprint TEXT,

@@ -13,7 +13,7 @@ This proposal uses a small set of typed predicates. Neither webhook content nor 
 | `github.pr.merged` | Inform a configured owner of the merge, independently of build results. |
 | `github.ci.completed` | Check the current PR, workflow, revision and attempt. |
 | `github.deployment.completed`, `github.deployment.failed` | Notify a configured release or operations owner. |
-| `alert.firing`, `alert.resolved` | Correlate state transitions by alert identity. |
+| `grafana.alert.firing`, `grafana.alert.resolved` | Correlate state transitions by alert identity. |
 | `generic.event` | Apply explicit source-scoped rules. |
 | `router.delivery.failed`, `router.agent.unavailable` | Raise one bounded escalation if configured. |
 
@@ -47,7 +47,7 @@ Agents have immutable router IDs. Provider bindings use verified provider and ex
 ## Evaluate a subscription
 
 1. Select enabled subscriptions for the authenticated source. The event must match one of the listed types. A repository list further restricts the source allowlist. An omitted or empty list never expands that allowlist.
-2. Combine conditions with AND. Membership within a list uses OR. `exclude_workflows` compares configured workflow identifiers. `severity` matches alert levels. `fallback_exhausted` applies to router events only.
+2. Combine conditions with AND. Membership within a list uses OR. `exclude_workflows` compares configured workflow identifiers. `severity` is reserved for future alert filtering. `fallback_exhausted` applies to router events only.
 3. Use provider checks for `latest_head_only`, `latest_attempt_only`, `pull_request_open`, `trusted_sender` and `current_comment`. Missing evidence is unknown. A temporary lookup failure enters bounded recovery. A verified mismatch suppresses the stale event. A false flag cannot bypass mandatory source checks.
 4. Resolve recipients, apply agent state and runtime eligibility, then coalesce overlapping rules for the same logical action and recipient. Retain the matched rule IDs. Conflicting fallback or acknowledgement requirements are configuration conflicts. Never choose by database row order.
 5. Recheck current ownership, subscription revision and eligibility immediately before sending or retrying. Reconcile any previously accepted attempt first. A policy edit cannot revoke work that already started.
