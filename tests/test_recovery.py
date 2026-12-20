@@ -14,9 +14,11 @@ from wakoba.common import Error, now, validate
 from wakoba.management import manage
 from wakoba.store import transaction
 
+pytestmark = pytest.mark.parametrize("lab", ["direct", "cutover"], indirect=True)
+
 
 @pytest.fixture
-def lab(tmp_path, monkeypatch):
+def lab(tmp_path, monkeypatch, request, switch_family):
     lab = SimpleNamespace(
         t=1000,
         mode="started",
@@ -164,6 +166,23 @@ def lab(tmp_path, monkeypatch):
             lab.tick = lambda: dispatch.sweep(lab.db, lab.cfg)
             lab.rows = lambda: api("/deliveries")["items"]
             lab.detail = lambda did: api(f"/deliveries/{did}/recovery")
+            if getattr(request, "param", None) == "cutover":
+                from wakoba import migration
+
+                migration.enable(lab.db)
+                event = dict(
+                    id="shadow",
+                    type="generic.event",
+                    source="urn:demo",
+                    specversion="1.0",
+                    time=now(),
+                    subject="test",
+                    datacontenttype="application/json",
+                    data={},
+                )
+                dispatch.admit(lab.db, "s", event, lab.cfg)
+                switch_family(lab.db, "s", "generic", "shadow", "completed")
+                assert not lab.sends
             yield lab
         finally:
             runtime.shutdown()

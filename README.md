@@ -4,7 +4,9 @@
 
 Wakoba is a self-hosted event router for AI agents. It answers three questions about an incoming event. Does anyone need to act? Who owns the work now? Did their runtime actually start it?
 
-**v0.3 local preview.** [Run the quickstart](docs/local.md) to send a synthetic event twice and observe one runtime start. This checkout includes a SQLite service, GitHub and generic ingress, a loopback HTTP receiver and a scoped MCP adapter. See [restart recovery and optional Outpost delivery](docs/recovery.md).
+**v0.4 local preview.** [Run the quickstart](docs/local.md) to send a synthetic event twice and observe one runtime start. This checkout includes a SQLite service, GitHub and generic ingress, a loopback HTTP receiver and a scoped MCP adapter. See [restart recovery and optional Outpost delivery](docs/recovery.md).
+
+Adopting Wakoba alongside another router? Start with the [shadow migration checklist](docs/migration.md) and [disposable comparison report](docs/pilot.md).
 
 ## Why Wakoba
 

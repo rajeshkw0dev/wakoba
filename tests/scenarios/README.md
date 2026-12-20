@@ -1,6 +1,6 @@
 # Routing acceptance scenarios
 
-These are proposed acceptance criteria, not executed tests. Each case starts from a clean synthetic workspace unless the case specifies earlier state. No live credentials, real repositories or model invocations are required.
+See the [v0.4 synthetic verification report](../../docs/pilot.md) for automated coverage and outstanding operator sign-off. Each case starts from a clean synthetic workspace unless the case specifies earlier state. No live credentials, real repositories or model invocations are required.
 
 ## Shared fixture
 

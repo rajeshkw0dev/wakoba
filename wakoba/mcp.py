@@ -166,7 +166,7 @@ def _result(text, data=None):
 
 def make_server(client: httpx.AsyncClient) -> Server:
     """Use a single caller-bound client. REST authorizes every operation independently."""
-    server = Server("wakoba", version="0.3.0")
+    server = Server("wakoba", version="0.4.0")
 
     @server.list_tools()
     async def discover():

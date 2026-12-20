@@ -443,10 +443,17 @@ def test_revoked_identity_is_not_trusted_on_restart(tmp_path, receiver):
         assert record["revision"] == 2 and not record["identities"][0]["verified"]
 
 
-def test_merged_while_paused_never_starts(setup, receiver, monkeypatch, tmp_path):
-    from wakoba import dispatch
+def test_merged_while_paused_never_starts(
+    setup, receiver, monkeypatch, tmp_path, switch_family
+):
+    from wakoba import dispatch, migration
 
     client, ids, provider = setup
+    db = tmp_path / "router.db"
+    migration.enable(db)
+    post(client)
+    assert not receiver.sends
+    switch_family(db, "src_github", "ci", "ci:11:900:2:completed")
     held = []
     with monkeypatch.context() as patch:
         patch.setattr(dispatch, "process", lambda *args: held.append(args))

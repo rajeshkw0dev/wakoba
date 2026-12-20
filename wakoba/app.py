@@ -102,9 +102,19 @@ async def read_body(request):
 
 def create_app(config, database):
     check_config(config)
+    if type(config.get("migration", False)) is not bool:
+        raise ValueError("migration must be boolean")
     initialize(database)
+    if config.get("migration"):
+        from .migration import enable
+
+        enable(database)
     # Fail closed if an administrator withdraws an identity proof between starts.
     with transaction(database, True) as db:
+        if db.execute("SELECT 1 FROM migration").fetchone() and any(
+            a.get("runtime_control") for a in config["actors"]
+        ):
+            raise ValueError("Migration requires routing-only lifecycle controls")
         _, state = snapshot(db)
         changed = False
         for agent in state["agents"].values():
@@ -169,8 +179,10 @@ def create_app(config, database):
         if not source:
             raise Error(404, "not_found")
         event = ingest(provider, source, request.headers, await read_body(request))
-        eid, duplicate = await run_in_threadpool(admit, database, source_id, event)
-        if not duplicate:
+        eid, duplicate = await run_in_threadpool(
+            admit, database, source_id, event, config
+        )
+        if not duplicate and not eid.startswith("shadow_"):
             tasks.add_task(dispatch, database, config, eid)
         return JSONResponse(
             dict(receipt_id=eid, duplicate=duplicate),
