@@ -1,0 +1,232 @@
+"""Authenticated management operations shared by REST and the stdio adapter."""
+
+import hashlib
+import json
+import re
+
+from . import registry, routing
+from .common import Error, page, validate
+from .store import audit, snapshot, transaction
+
+
+def allowed(config, actor, sid):
+    src = config["sources"].get(sid)
+    return (
+        src
+        and registry.source_allowed(actor, sid)
+        and (actor["role"] != "lead" or src["group"] in actor["groups"])
+    )
+
+
+def simulate(state, config, actor, body):
+    validate("SimulationInput", body)
+    sid = body["source_id"]
+    if not allowed(config, actor, sid):
+        raise Error(403, "source_forbidden")
+    if assumption := body.get("assume"):
+        aid = assumption["agent_id"]
+        if not registry.visible(state, actor, aid):
+            raise Error(403, "agent_forbidden")
+        state["agents"][aid]["state"] = assumption["state"]
+    decision = routing.decide(state, config, sid, body["event"])
+    if any(not registry.visible(state, actor, aid) for aid in decision["agent_ids"]):
+        raise Error(403, "outside_scope")
+    if any(
+        not registry.can_read(state, config, actor, state["subscriptions"][sid])
+        for sid in decision["subscription_ids"]
+    ):
+        raise Error(403, "outside_scope")
+    return decision
+
+
+def history(db, state, config, actor, path, query):
+    parts = path.strip("/").split("/")
+    if path == "/audit":
+        if actor["role"] not in {"admin", "chief", "operator"}:
+            raise Error(403, "forbidden")
+        rows = [
+            json.loads(r[0])
+            for r in db.execute("SELECT data FROM audit ORDER BY rowid DESC")
+        ]
+        return page(rows, actor, path, query)
+    if (
+        parts[0] == "events"
+        and len(parts) <= 3
+        and (len(parts) < 3 or parts[2] == "trace")
+    ):
+        items = []
+        for row in db.execute(
+            "SELECT * FROM events WHERE (? IS NULL OR id=?) ORDER BY rowid DESC",
+            (parts[1],) * 2 if len(parts) > 1 else (None, None),
+        ):
+            if not allowed(config, actor, row["source"]):
+                continue
+            event = json.loads(row["event"])
+            fields = dict(
+                source_id=row["source"],
+                event_type=event["type"],
+                repository=event["data"].get("repository"),
+                pull_request=event["data"].get("pull_request"),
+            )
+            if any(k in query and str(v) != query[k] for k, v in fields.items()):
+                continue
+            decision = json.loads(row["decision"]) if row["decision"] else {}
+            ids = decision.get("agent_ids", [])
+            if actor["role"] in {"lead", "agent"} and (
+                not ids or not all(registry.visible(state, actor, i) for i in ids)
+            ):
+                continue
+            # Generic input is opaque and may contain sensitive fields.
+            if event["type"] == "generic.event":
+                event["data"] = {}
+            result = dict(event_id=row["id"], event=event)
+            if len(parts) == 3:
+                if not decision:
+                    raise Error(503, "evaluation_pending")
+                deliveries = [
+                    json.loads(d[0])
+                    for d in db.execute(
+                        "SELECT data FROM deliveries WHERE event_id=?", (row["id"],)
+                    )
+                ]
+                if actor["role"] in {"lead", "agent"}:
+                    decision.pop("initial_agent_ids", None)
+                result.update(
+                    **decision, source_id=row["source"], deliveries=deliveries
+                )
+            if len(parts) > 1:
+                return result
+            items.append(result)
+        if len(parts) == 1:
+            return page(items, actor, path, query)
+    if parts[0] in {"deliveries", "executions"} and len(parts) <= 2:
+        items = []
+        for row in db.execute("SELECT * FROM deliveries ORDER BY rowid DESC"):
+            if not allowed(config, actor, row["source"]) or not registry.visible(
+                state, actor, row["agent"]
+            ):
+                continue
+            item = json.loads(row["data"])
+            if parts[0] == "executions":
+                if not row["execution"] or len(parts) != 2:
+                    continue
+                item = json.loads(row["execution"])
+            if len(parts) == 2 and item["id"] == parts[1]:
+                return item
+            if all(
+                k not in query or query[k] == item[k]
+                for k in ("event_id", "agent_id", "state")
+            ):
+                items.append(item)
+        if len(parts) == 1 and parts[0] == "deliveries":
+            return page(items, actor, path, query)
+    raise Error(404, "not_found")
+
+
+def manage(database, config, actor, method, path, query, body, headers):
+    from .mcp import READ_TOOLS, WRITE_TOOLS
+
+    writer = actor["role"] in {"admin", "chief", "lead"}
+    if method == "GET" and path == "/capabilities":
+        return dict(
+            sources=[s for s in config["sources"] if allowed(config, actor, s)],
+            destinations=[config["destination_id"]],
+            transports=["http"],
+            permissions=list(READ_TOOLS) + (list(WRITE_TOOLS) if writer else []),
+        )
+    if method == "GET" or (
+        method == "POST"
+        and path in {"/subscriptions/simulate", "/subscriptions/validate"}
+    ):
+        with transaction(database) as db:
+            _, state = snapshot(db)
+            if method == "GET" and path.split("/")[1] in {
+                "events",
+                "deliveries",
+                "executions",
+                "audit",
+            }:
+                return history(db, state, config, actor, path, query)
+        if method == "POST" and path == "/subscriptions/simulate":
+            return simulate(state, config, actor, body)
+        return registry.handle(state, config, actor, method, path, query, body, None)
+
+    action = f"{method} {path}"
+    with transaction(database, True) as db:
+        try:
+            if not writer:
+                raise Error(403, "forbidden")
+            if path.endswith("/transfer"):
+                raise Error(501, "unsupported_operation")
+            key = headers.get("idempotency-key", "").strip()
+            if not 1 <= len(key) <= 200 or query.get("dry_run", "false") not in (
+                "true",
+                "false",
+            ):
+                raise Error(400, "invalid_mutation")
+            match = headers.get("if-match")
+            if match is not None and not re.fullmatch(r'"[1-9][0-9]{0,17}"', match):
+                raise Error(400, "invalid_revision")
+            revision = int(match[1:-1]) if match else None
+            principal = actor["id"]
+            fingerprint = hashlib.sha256(
+                json.dumps([action, query, match, body], sort_keys=True).encode()
+            ).hexdigest()
+            prior = db.execute(
+                "SELECT * FROM mutations WHERE principal=? AND key=?", (principal, key)
+            ).fetchone()
+            _, state = snapshot(db)
+            if prior:
+                if prior["fingerprint"] != fingerprint:
+                    raise Error(409, "idempotency_conflict")
+                record = json.loads(prior["result"])
+                result = record["response"]
+                rid = result["resource_id"]
+                if record["actor"] != actor or (
+                    rid in state["agents"] and not registry.visible(state, actor, rid)
+                ):
+                    raise Error(403, "scope_changed")
+                if rid in state["subscriptions"]:
+                    registry.handle(
+                        state,
+                        config,
+                        actor,
+                        "GET",
+                        f"/subscriptions/{rid}",
+                        {},
+                        None,
+                        None,
+                    )
+            else:
+                result = registry.handle(
+                    state, config, actor, method, path, query, body, revision
+                )
+                result["dry_run"] = query.get("dry_run") == "true"
+                validate("Mutation", result)
+                if not result["dry_run"]:
+                    db.execute(
+                        "UPDATE registry SET version=version+1,data=?",
+                        (json.dumps(state),),
+                    )
+                db.execute(
+                    "INSERT INTO mutations VALUES (?,?,?,?)",
+                    (
+                        principal,
+                        key,
+                        fingerprint,
+                        json.dumps(dict(actor=actor, response=result)),
+                    ),
+                )
+            audit(
+                db,
+                actor,
+                action,
+                "replayed" if prior else "preview" if result["dry_run"] else "applied",
+                result["resource_id"],
+                result["revision"],
+            )
+            return result
+        except Error as exc:
+            audit(db, actor, action, exc.code)
+            error = exc
+    raise error
