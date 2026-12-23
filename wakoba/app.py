@@ -80,7 +80,7 @@ def check_config(config):
                 or not all(
                     isinstance(i, str) and i.isdigit() for i in source["senders"]
                 )
-                or not source["token"]
+                or bool(source.get("token")) == callable(source.get("issue_reader"))
             ):
                 raise ValueError("Missing GitHub trust configuration")
         elif source["provider"] == "grafana":
