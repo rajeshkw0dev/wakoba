@@ -59,6 +59,8 @@ def check(config):
 
 
 def _request(config, method, path, **kwargs):
+    if request := config["rerun"].get("request"):
+        return request(method, path, **kwargs)
     response = httpx.request(
         method,
         config["receiver"].rstrip("/") + "/agents" + path,

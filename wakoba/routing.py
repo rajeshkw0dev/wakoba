@@ -267,7 +267,10 @@ def _is_closed_release(issue):
 
 def _check_release(source, data):
     number = _positive(data["issue_number"])
-    current = _read(source, data["repository"], f"issues/{number}")
+    if issue_reader := source.get("issue_reader"):
+        current = issue_reader(data["repository"], number)
+    else:
+        current = _read(source, data["repository"], f"issues/{number}")
     if (
         not _is_closed_release(current)
         or current["id"] != _positive(data["issue_id"])
