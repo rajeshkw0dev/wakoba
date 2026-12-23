@@ -1,0 +1,10 @@
+{
+  "name": "Recheck waiting PRs after a release closes",
+  "source_id": "src_github",
+  "enabled": false,
+  "events": ["github.release.closed"],
+  "repositories": ["example/widgets"],
+  "recipient": {"resolve": "team_lead"},
+  "conditions": {"trusted_sender": true},
+  "delivery": {"fallback": "none", "acknowledgement": "execution_started"}
+}

@@ -147,6 +147,7 @@ def test_scoped_discovery_and_new_and_old_rule_scope(call):
         "github.ci.completed",
         "github.mention.created",
         "github.mention.updated",
+        "github.release.closed",
     }
     assert call("POST", "/subscriptions/validate", RULE, actor=LEAD)["valid"]
     assert not call("GET", "/subscriptions")["items"]

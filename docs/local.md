@@ -86,3 +86,18 @@ The service POSTs delivery_id, external_id, event and reason as JSON to the conf
 ## Recovery and limits
 
 See [delivery recovery](recovery.md) for receiver lookup, optional Outpost configuration, retry ownership, manual controls and upgrade limits. Use isolated traffic. Protect the database and retire test files after use. This preview has no production retention policy or automatic cleanup.
+
+### Release closeouts
+
+Subscribe the engineering lead to `github.release.closed` using the
+[release subscription example](../examples/github-engineering-team/release-close-subscription.json).
+Replace the source and repository with the actual release-tracker source. Enable the
+GitHub **Issues** webhook event on that source. Wakoba accepts signed closes of
+versioned release trackers from the configured senders, rechecks the matching
+closure before delivery, and uses one delivery identity for the same close.
+Test the subscription before enabling it.
+
+The delivered event identifies the GitHub repository, issue and closure time.
+The lead should resume only work explicitly waiting on that tracker and recheck
+each PR's current merge eligibility. Release close events grant no merge or
+deployment permissions.

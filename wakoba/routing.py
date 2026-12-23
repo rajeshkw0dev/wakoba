@@ -11,6 +11,10 @@ from . import alerts
 from .common import Error, now, validate
 
 CI = "github.ci.completed"
+RELEASE_CLOSED = "github.release.closed"
+_RELEASE_TITLE = re.compile(
+    r"^Release (?:lab|prod|desk|dev)-v\d{4}\.\d{2}\.\d{2}-\d+(?:\s|$)"
+)
 MENTIONS = {"github.mention.created", "github.mention.updated"}
 GENERIC = "generic.event"
 _REPOSITORY = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
@@ -76,6 +80,7 @@ def event_types(provider):
             ],
             "resolvers": [*static, *_PR_RESOLVERS],
         },
+        RELEASE_CLOSED: {"filters": ["trusted_sender"], "resolvers": static},
         **{
             kind: {
                 "filters": ["trusted_sender", "current_comment"],
@@ -140,6 +145,17 @@ def _github(source, kind, payload):
                 else None,
                 conclusion=_text(run["conclusion"]),
             )
+    elif kind == "issues" and action == "closed":
+        issue = payload["issue"]
+        if _is_closed_release(issue):
+            typ = RELEASE_CLOSED
+            number = _positive(issue["number"])
+            subject = f"issue/{number}"
+            data.update(
+                issue_number=number,
+                issue_id=_positive(issue["id"]),
+                closed_at=_text(issue["closed_at"]),
+            )
     elif kind == "issue_comment" and action in {"created", "edited"}:
         comment = payload["comment"]
         if str(_positive(comment["user"]["id"])) != sender:
@@ -159,6 +175,8 @@ def _github(source, kind, payload):
 
     if typ == CI:
         key = f"ci:{rid}:{data['run_id']}:{data['attempt']}:completed"
+    elif typ == RELEASE_CLOSED:
+        key = f"release-closed:{rid}:{data['issue_id']}:{data['closed_at']}"
     else:
         key = hashlib.sha256(
             json.dumps([typ, data], sort_keys=True).encode()
@@ -236,6 +254,28 @@ def _read(source, repo, path, **params):
     )
     response.raise_for_status()
     return response.json()
+
+
+def _is_closed_release(issue):
+    return (
+        "pull_request" not in issue
+        and issue.get("state") == "closed"
+        and bool(issue.get("closed_at"))
+        and bool(_RELEASE_TITLE.match(_text(issue["title"])))
+    )
+
+
+def _check_release(source, data):
+    number = _positive(data["issue_number"])
+    current = _read(source, data["repository"], f"issues/{number}")
+    if (
+        not _is_closed_release(current)
+        or current["id"] != _positive(data["issue_id"])
+        or current["number"] != number
+        or current["closed_at"] != data["closed_at"]
+    ):
+        return "release_close_changed"
+    return None
 
 
 def _check_comment(source, data):
@@ -456,6 +496,8 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
             ]
             if not matched:
                 return result("ignore", "workflow_excluded")
+        elif typ == RELEASE_CLOSED and (stale := _check_release(source, data)):
+            return result("ignore", stale)
         elif typ in MENTIONS and (stale := _check_comment(source, data)):
             return result("ignore", stale)
     except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):

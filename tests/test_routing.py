@@ -352,3 +352,54 @@ def test_ci_label_missing_evidence_and_scope(state, github):
     pr["labels"].append({"name": "owner:ash"})
     result = decide(state, signed())
     assert result["reason"] == "owner_ambiguous" and not result["agent_ids"]
+
+
+def test_release_close_routes_once_to_the_configured_lead(state, github):
+    state["subscriptions"]["sub_release"] = dict(
+        state["subscriptions"]["sub_ci"],
+        id="sub_release",
+        events=[routing.RELEASE_CLOSED],
+        recipient={"resolve": "team_lead"},
+        conditions={},
+    )
+    issue = {
+        "number": 31,
+        "id": 909,
+        "title": "Release lab-v2026.12.18-4 (Lab BE)",
+        "state": "closed",
+        "closed_at": "2026-12-23T03:16:28Z",
+        "body": "Untrusted text is not part of the wake.",
+    }
+    github["issues/31"] = deepcopy(issue)
+    event = signed("issues", action="closed", issue=issue)
+    replay = signed("issues", action="closed", issue=issue)
+    assert event["type"] == routing.RELEASE_CLOSED
+    assert "Untrusted text" not in json.dumps(event)
+    assert routing.action_key(event) == routing.action_key(replay)
+    assert decide(state, event)["agent_ids"] == ["agt_lead"]
+
+    github["issues/31"]["state"] = "open"
+    assert decide(state, event)["reason"] == "release_close_changed"
+    github["issues/31"] = {**issue, "closed_at": "2026-12-24T03:16:28Z"}
+    assert decide(state, event)["reason"] == "release_close_changed"
+    later = signed("issues", action="closed", issue=github["issues/31"])
+    assert routing.action_key(later) != routing.action_key(event)
+    assert decide(state, later)["agent_ids"] == ["agt_lead"]
+
+
+@pytest.mark.parametrize(
+    ("action", "title"),
+    [
+        ("closed", "Fix Lab release permissions"),
+        ("reopened", "Release lab-v2026.12.18-4"),
+    ],
+)
+def test_other_issue_updates_are_not_release_close_events(action, title):
+    issue = {
+        "id": 1,
+        "number": 1,
+        "state": "closed",
+        "closed_at": "now",
+        "title": title,
+    }
+    assert signed("issues", action=action, issue=issue)["type"] == "github.ignored"
