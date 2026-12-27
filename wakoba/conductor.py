@@ -669,14 +669,13 @@ def _report(database, config, actor, flow, body):
         _, state = snapshot(db)
         delivery = db.execute(
             """SELECT d.*, j.reserved FROM deliveries d JOIN jobs j ON j.id=d.id
-            WHERE d.source=? AND d.action IN (?,?)
-            ORDER BY (d.action IS ? AND j.reserved IS NOT NULL) DESC, d.rowid ASC""",
+            WHERE d.source=? AND d.action IN (?,?,?)
+            ORDER BY (j.reserved IS NOT NULL) DESC, d.rowid DESC""",
             (
                 c["source_id"],
-                note["action"]
-                if actor != owner or note.get("role") == "recheck"
-                else tid,
-                note.get("reminder"),
+                # A new owner or independent recheck requires its own receipt.
+                tid if actor == owner and note.get("role") != "recheck" else None,
+                note.get("action"),
                 note.get("reminder"),
             ),
         ).fetchone()

@@ -1401,8 +1401,9 @@ def test_human_decision_is_not_a_missing_report(adapter, monkeypatch):
     ) == ("needs_you", "requester")
 
 
+@pytest.mark.parametrize("repair", [False, True])
 def test_reminder_can_report_after_original_run_errored(
-    adapter, assigned_step, monkeypatch
+    adapter, assigned_step, monkeypatch, repair
 ):
     app, db, config, flow, sent = adapter
     # The original lookup records a failed execution. Its reminder receives a
@@ -1415,7 +1416,8 @@ def test_reminder_can_report_after_original_run_errored(
 
     def send(_, body):
         sent.append(body)
-        return dict(state="accepted", runtime_run_id="reminded", receipt_id="reminded")
+        run = "reminded" if len(sent) == 2 else "repair"
+        return dict(state="accepted", runtime_run_id=run, receipt_id=run)
 
     monkeypatch.setattr(rerun, "send", send)
     dispatch.sweep(db, config)
@@ -1426,11 +1428,19 @@ def test_reminder_can_report_after_original_run_errored(
     )
     assert app.post(BASE + "report", json=report).status_code == 409
     ended(monkeypatch)
+    if repair:
+        blocked = dict(
+            report, run_id="reminded", outcome="blocked", evidence="Missing input"
+        )
+        app.post(BASE + "report", json=blocked).raise_for_status()
+        dispatch.sweep(db, config)
+        assert sent[-1]["event"]["data"]["role"] == "repair"
+        report["run_id"] = "repair"
     app.post(BASE + "report", json=report).raise_for_status()
     assert flow["tasks"][0]["status"] == "COMPLETED"
     conductor.tick(db, config, recover=True)
     dispatch.sweep(db, config)
-    assert len(sent) == 2
+    assert len(sent) == (3 if repair else 2)
 
 
 def test_wait_can_remind_a_repair_owner_but_never_replay_the_wait(adapter, monkeypatch):
