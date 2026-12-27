@@ -220,6 +220,7 @@ def publish(database, c, actor, key, body, api):
             "when",
             "assignee",
             "requester",
+            "event",
         }:
             raise Error(422, "invalid_step")
         step = raw.copy()
@@ -237,7 +238,28 @@ def publish(database, c, actor, key, body, api):
             raise Error(422, "invalid_step")
         refs.add(ref)
         role = step.get("role")
-        if role == "subworkflow":
+        if "event" in step and role != "wait":
+            raise Error(422, "invalid_step")
+        if role == "wait":
+            if (
+                len(spec["steps"]) < 2
+                or spec["steps"][-2]["role"] not in ("assignee", "requester")
+                or set(step) != {"name", "role", "event"}
+            ):
+                raise Error(422, "invalid_wait")
+            previous = spec["steps"][-2]["name"]
+            tasks.append(
+                dict(
+                    name="wait",
+                    type="WAIT",
+                    taskReferenceName=ref,
+                    inputParameters={
+                        "event": _name(step["event"]),
+                        "watch": "${" + previous + ".output.watch}",
+                    },
+                )
+            )
+        elif role == "subworkflow":
             child = _name(step.get("workflow"))
             if child not in versions:
                 raise Error(422, "invalid_subworkflow")

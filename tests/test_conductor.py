@@ -461,6 +461,105 @@ def test_restricted_template_versions(adapter):
     assert parent["tasks"][0]["subWorkflowParam"] == dict(name="report", version=1)
 
 
+def test_wait_requires_a_preceding_report(adapter):
+    app, _, config, _, _ = adapter
+    send = dict(name="send", role="requester")
+    wait = dict(name="receipt", role="wait", event="document_received")
+    for steps in (
+        [wait],
+        [dict(send, role="approval"), wait],
+        [send, wait, dict(wait, name="again")],
+        [send, dict(wait, event="not valid")],
+        [send, dict(wait, workflow="document")],
+        [send, dict(wait, instruction="Do something")],
+        [dict(send, event="other")],
+    ):
+        assert save(app, "letters", steps).status_code == 422
+    assert "_definitions" not in config
+
+
+@pytest.mark.parametrize(
+    "role,actor", [("assignee", "maker"), ("requester", "requester")]
+)
+def test_external_wait_survives_restart_without_participant_dispatch(
+    adapter, role, actor
+):
+    app, db, config, flow, sent = adapter
+    steps = [
+        dict(name="send", role=role),
+        dict(name="receipt", role="wait", event="document_received"),
+        dict(name="file", role="requester"),
+    ]
+    save(app, "letters", steps).raise_for_status()
+    assert config["_definitions"][0]["tasks"][1] == dict(
+        name="wait",
+        taskReferenceName="receipt",
+        type="WAIT",
+        inputParameters=dict(event="document_received", watch="${send.output.watch}"),
+    )
+    app.post(BASE + "start", json=dict(START, name="letters")).raise_for_status()
+    work = claim(flow, "send")
+    conductor.tick(db, config, recover=True)
+    assert sent[0]["event"]["data"]["wait_event"] == "document_received"
+    report = dict(
+        actor_id=actor,
+        workflow_id="wf1",
+        task_id=work,
+        evidence="Sent",
+        outcome="completed",
+    )
+    assert app.post(BASE + "report", json=report).status_code == 422
+    for bad in (
+        {},
+        {"id": True},
+        {"id": {}},
+        {"id": " "},
+        {"id": "x" * 257},
+        {"id": 2**53},
+    ):
+        assert (
+            app.post(BASE + "report", json=dict(report, watch=bad)).status_code == 422
+        )
+    watch = {"document": "letter", "revision": 3}
+    report["watch"] = watch
+    app.post(BASE + "report", json=report).raise_for_status()
+    assert flow["tasks"][0]["outputData"]["watch"] == watch
+    app.post(BASE + "report", json=report).raise_for_status()
+    tid = claim(flow, "receipt")
+    flow["tasks"][-1]["taskType"] = "WAIT"
+    app = TestClient(create_app(config, db), headers=HEADERS)
+    conductor.tick(db, config, recover=True)
+    assert len(sent) == 1
+    status = dict(actor_id=actor, workflow_id="wf1")
+    current = app.post(BASE + "status", json=status).raise_for_status().json()
+    assert current["steps"][-1] == dict(
+        **steps[1],
+        task_id=tid,
+        owner_id="conductor",
+        owner_name="Conductor",
+        status="IN_PROGRESS",
+    )
+    for who in ("maker", "requester", "observer"):
+        assert (
+            app.post(
+                BASE + "report", json=dict(report, task_id=tid, actor_id=who)
+            ).status_code
+            == 403
+        )
+    output = dict(outcome="completed", evidence="Signed receipt")
+    flow["tasks"][-1].update(status="COMPLETED", outputData=output)
+    final = claim(flow, "file")
+    conductor.tick(db, config, recover=True)
+    assert len(sent) == 2
+    assert sent[-1]["event"]["data"]["previous"] == output
+    assert (
+        app.post(
+            BASE + "report", json=dict(report, actor_id="requester", task_id=final)
+        ).status_code
+        == 422
+    )
+
+
 @pytest.mark.parametrize("approved", [True, False])
 def test_approval_uses_trusted_decision(adapter, approved):
     app, db, config, flow, sent = adapter
