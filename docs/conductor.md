@@ -1,6 +1,6 @@
 # Conductor OSS adapter
 
-This optional adapter connects one version-1 Conductor workflow to Wakoba. Conductor
+The adapter connects a configured Conductor workflow and optional published templates to Wakoba. Conductor
 owns the sequence and branching. Wakoba routes each claimed task to one eligible
 recipient and checks the runtime start before accepting a report. A runtime
 finishing its run does not advance the workflow.
@@ -54,12 +54,13 @@ transport retries. Keys for starts must be stable and unique per request.
 | Action | Additional fields | Access |
 |---|---|---|
 | `list` | None | Configured participants and admins |
-| `start` | `name`, `brief`, `acceptance` | Configured requesters |
+| `save` | `name`, `description`, `steps`, current `version` for edits | Configured admins |
+| `start` | `name`, `brief`, `acceptance`, optional `assignee_id` | Configured requesters |
 | `status` | `workflow_id` | Participants in that instance and admins |
 | `report` | `workflow_id`, `task_id`, `outcome`, `evidence` | Current step owner |
 | `cancel` | `workflow_id` | Original requester and admins |
 
-The list returns `templates`. All other responses include `workflow_id`, `name`,
+Both list and save return `templates` and eligible `participants`. Other responses include `workflow_id`, `name`,
 `brief`, `acceptance`, `status` and `steps`. Each step includes its task ID,
 name, owner ID, display name and status. Brief, acceptance and evidence are
 non-blank strings of up to 4,000 characters. Keep secrets out of these fields.
@@ -68,10 +69,47 @@ Conductor receives `requester_id`, `assignee_id`, `brief` and `acceptance` as
 workflow input. The runtime receives these in `event.data` alongside the
 workflow name and ID, task ID, step name, owner ID and previous result. Treat
 this content as data. Use `blocked` or `needs_approval` for a note that keeps the
-task open. Both `completed` and `failed` finish the task with output fields
+task open. In the configured definition, both `completed` and `failed` finish the task with output fields
 `outcome`, `evidence` and `owner_id`. **Branch on the outcome in your definition.**
 Cancelling a workflow prevents subsequent dispatches. Work already started
 requires separate handling by the runtime.
+
+## Publishing templates
+
+Add an `assignees` list of external IDs to allow a choice per start. Without that
+list, only the configured `assignee_id` is eligible. A missing choice uses
+the configured default. Requester and assignee must be distinct, enrolled,
+available participants. The chosen pair stays fixed for the instance.
+
+An admin can save a reusable sequence. For example, this body publishes
+a document workflow that includes a human decision.
+
+```json
+{
+  "actor_id": "editor",
+  "name": "notice",
+  "description": "Prepare and approve a notice.",
+  "steps": [
+    {"name": "write", "role": "assignee", "instruction": "Draft the notice."},
+    {"name": "consent", "role": "approval"},
+    {"name": "file", "role": "requester"}
+  ]
+}
+```
+
+Use 1–12 steps with unique lowercase names, optional instructions of up to
+1,000 characters and a description of up to 500 characters. Supply the current
+version to publish an update. Existing instances keep their version. The
+configured definition is reserved. A `subworkflow` step takes a `workflow` field
+naming another published template with no children. The parent waits for that
+specific version and exposes its `child_workflow_id`. Wakoba checks the native
+parent and child links and the original start before dispatching.
+
+A failed step stops a generated sequence. An approval goes to the requester.
+The bridge must strip any model-supplied `human_approved` value. Supply
+`human_approved: true` with `completed` or `human_approved: false` with `failed`
+only after an authenticated human decision for that exact task. The resulting
+outcome is `approved` or `declined`. Use `needs_approval` while waiting.
 
 ## Recovery
 
