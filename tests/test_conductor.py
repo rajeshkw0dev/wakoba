@@ -426,6 +426,177 @@ def save(app, name, steps, **extra):
     return app.post(BASE + "save", json=data, headers={"Idempotency-Key": uuid4().hex})
 
 
+@pytest.fixture
+def assigned_step(adapter):
+    app, db, config, flow, _ = adapter
+    save(
+        app,
+        "notice",
+        [dict(name="draft", role="assignee"), dict(name="file", role="requester")],
+    ).raise_for_status()
+    app.post(BASE + "start", json=dict(START, name="notice")).raise_for_status()
+    tid = claim(flow, "draft")
+    conductor.tick(db, config, recover=True)
+    return dict(
+        actor_id="maker", workflow_id="wf1", task_id=tid, evidence="Missing attachment"
+    )
+
+
+@pytest.mark.parametrize("outcome", ["blocked", "failed"])
+def test_repair_returns_once_to_owner_and_resumes_same_task(
+    adapter, assigned_step, outcome
+):
+    app, db, config, flow, sent = adapter
+    report = dict(assigned_step, outcome=outcome)
+    result = app.post(BASE + "report", json=report).raise_for_status().json()
+    assert result["status"] == "RUNNING"
+    (step,) = result["steps"]
+    assert step["status"] == "IN_PROGRESS" and step["outcome"] == "blocked"
+    assert step["role"] == "repair"
+    assert step["owner_id"] == "maker" and step["task_id"] == report["task_id"]
+    assert step["evidence"] == report["evidence"]
+
+    # Restart between reporting and delivery, then replay the original report.
+    app = TestClient(create_app(config, db), headers=HEADERS)
+    for _ in range(2):
+        app.post(BASE + "report", json=report).raise_for_status()
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert [s["external_id"] for s in sent] == ["maker", "maker"]
+    repair = sent[-1]["event"]
+    assert repair["id"] != report["task_id"]
+    assert repair["data"]["role"] == "repair"
+    assert repair["data"]["task_id"] == report["task_id"]
+    assert repair["data"]["workflow_id"] == report["workflow_id"]
+    assert conductor.active(db, config, "adapter", repair, "maker")
+    assert not conductor.active(db, config, "adapter", repair, "requester")
+
+    # A differently worded blocker must not create an endless repair loop.
+    app.post(
+        BASE + "report", json=dict(report, evidence="Still missing")
+    ).raise_for_status()
+    dispatch.sweep(db, config)
+    assert sum(s["event"]["data"]["role"] == "repair" for s in sent) == 1
+    fixed = dict(report, outcome="completed", evidence="Attachment verified")
+    assert (
+        app.post(BASE + "report", json=dict(fixed, actor_id="requester")).status_code
+        == 403
+    )
+    app.post(BASE + "report", json=fixed).raise_for_status()
+    app.post(BASE + "report", json=fixed).raise_for_status()
+    assert not conductor.active(db, config, "adapter", repair, "maker")
+    assert flow["tasks"][0]["status"] == "COMPLETED"
+    before = len(sent)
+    next_id = claim(flow, "file")
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert len(sent) == before + 1 and sent[-1]["external_id"] == "requester"
+    data = sent[-1]["event"]["data"]
+    assert (
+        data["task_id"] == next_id and data["previous"]["evidence"] == fixed["evidence"]
+    )
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_repair_by_another_owner_requires_original_owner_to_recheck(
+    adapter, assigned_step, passed
+):
+    app, db, config, flow, sent = adapter
+    config["conductor"]["repair_roles"] = {"notice": {"draft": "requester"}}
+    failed = dict(assigned_step, outcome="failed")
+    app.post(BASE + "report", json=failed).raise_for_status()
+    dispatch.sweep(db, config)
+    assert [entry["external_id"] for entry in sent] == ["maker", "requester"]
+    repair = sent[-1]["event"]
+    assert repair["data"]["role"] == "repair"
+    assert repair["data"]["task_id"] == assigned_step["task_id"]
+    checked = dict(assigned_step, outcome="completed", evidence="Attachment checked")
+    assert app.post(BASE + "report", json=checked).status_code in (403, 409)
+
+    # Fixing the input is not acceptance of the work.
+    fixed = dict(checked, actor_id="requester", evidence="Attachment supplied")
+    app.post(BASE + "report", json=fixed).raise_for_status()
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    assert not conductor.active(db, config, "adapter", repair, "requester")
+    assert app.post(BASE + "report", json=checked).status_code in (403, 409)
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert [entry["external_id"] for entry in sent] == ["maker", "requester", "maker"]
+    recheck = sent[-1]["event"]
+    assert recheck["data"]["task_id"] == assigned_step["task_id"]
+    assert recheck["data"]["role"] == "recheck"
+    assert recheck["id"].startswith("recheck-")
+    assert recheck["data"]["evidence"] == fixed["evidence"]
+    assert conductor.active(db, config, "adapter", recheck, "maker")
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    assert app.post(
+        BASE + "report", json=dict(fixed, evidence="Self-approved")
+    ).status_code in (403, 409)
+    if not passed:
+        app.post(
+            BASE + "report", json=dict(failed, evidence="Still incorrect")
+        ).raise_for_status()
+        for _ in range(2):
+            conductor.tick(db, config, recover=True)
+            dispatch.sweep(db, config)
+        assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+        assert [item["event"]["data"]["role"] for item in sent[3:]] == ["handback"]
+        return
+    app.post(BASE + "report", json=checked).raise_for_status()
+    assert not conductor.active(db, config, "adapter", recheck, "maker")
+    assert flow["tasks"][0]["status"] == "COMPLETED"
+    assert flow["tasks"][0]["outputData"]["evidence"] == checked["evidence"]
+    dispatch.sweep(db, config)
+    assert len(sent) == 3
+
+
+def test_approval_does_not_reset_repair_limit(adapter, assigned_step):
+    app, db, config, flow, sent = adapter
+    for outcome, evidence in (
+        ("blocked", "Missing attachment"),
+        ("needs_approval", "Permission required"),
+        ("blocked", "Attachment still missing"),
+    ):
+        report = dict(assigned_step, outcome=outcome, evidence=evidence)
+        result = app.post(BASE + "report", json=report).raise_for_status().json()
+        dispatch.sweep(db, config)
+
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    assert result["steps"][0]["outcome"] == "blocked"
+    assert result["steps"][0]["evidence"] == "Attachment still missing"
+    assert [s["event"]["data"]["role"] for s in sent] == [
+        "assignee",
+        "repair",
+        "handback",
+    ]
+    assert sent[-1]["event"]["data"]["outcome"] == "needs_approval"
+
+
+@pytest.mark.parametrize("change", ["cancel", "completed", "needs_approval"])
+def test_queued_repair_is_rechecked_before_dispatch(adapter, assigned_step, change):
+    app, db, config, _, sent = adapter
+    app.post(
+        BASE + "report", json=dict(assigned_step, outcome="blocked")
+    ).raise_for_status()
+    if change == "cancel":
+        app.post(
+            BASE + "cancel", json=dict(actor_id="requester", workflow_id="wf1")
+        ).raise_for_status()
+    else:
+        app.post(
+            BASE + "report", json=dict(assigned_step, outcome=change)
+        ).raise_for_status()
+    dispatch.sweep(db, config)
+    assert [s["event"]["data"]["role"] for s in sent] == (
+        ["assignee", "handback"] if change == "needs_approval" else ["assignee"]
+    )
+    if change == "needs_approval":
+        assert sent[-1]["external_id"] == "requester"
+        assert sent[-1]["event"]["data"]["outcome"] == "needs_approval"
+
+
 def test_restricted_template_versions(adapter):
     app, _, config, _, _ = adapter
     step = dict(name="write", role="assignee", instruction="Draft a report")
@@ -613,6 +784,8 @@ def test_approval_uses_trusted_decision(adapter, approved):
     step = result["steps"][0]
     assert step["outcome"] == ("approved" if approved else "declined")
     assert step["status"] == ("COMPLETED" if approved else "FAILED_WITH_TERMINAL_ERROR")
+    dispatch.sweep(db, config)
+    assert [item["event"]["data"]["role"] for item in sent] == ["approval"]
 
 
 def test_only_bound_child_can_dispatch(adapter, monkeypatch):
@@ -674,6 +847,31 @@ def test_only_bound_child_can_dispatch(adapter, monkeypatch):
         ).status_code
         == 403
     )
+
+    # A generated child stays nested while its owner repairs it.
+    app.post(
+        BASE + "report",
+        json=dict(
+            actor_id="maker",
+            workflow_id="kid",
+            task_id=child["tasks"][0]["taskId"],
+            outcome="blocked",
+            evidence="Missing attachment",
+        ),
+    ).raise_for_status()
+    dispatch.sweep(db, config)
+    assert [entry["external_id"] for entry in sent] == ["maker", "maker"]
+    repair = sent[-1]["event"]
+    assert repair["data"]["role"] == "repair"
+    assert repair["data"]["workflow_id"] == "kid"
+    assert repair["data"]["root_workflow_id"] == "wf1"
+    status = (
+        app.post(BASE + "status", json=dict(actor_id="requester", workflow_id="wf1"))
+        .raise_for_status()
+        .json()
+    )
+    assert status["steps"][0]["outcome"] == "blocked"
+    assert status["steps"][0]["evidence"] == "Missing attachment"
 
 
 @pytest.mark.parametrize("mismatch", ["none", "role", "extra_task", "changed_target"])
