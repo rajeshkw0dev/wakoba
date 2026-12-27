@@ -213,6 +213,54 @@ def test_adapter(adapter):
         )
 
 
+@pytest.mark.parametrize("outcome", ["blocked", "needs_approval"])
+def test_handback_is_once_and_does_not_advance(adapter, outcome):
+    app, db, config, flow, sent = adapter
+    app.post(BASE + "start", json=START).raise_for_status()
+    tid = claim(flow, "draft__1")
+    conductor.tick(db, config, recover=True)
+    report = dict(
+        actor_id="maker",
+        workflow_id="wf1",
+        task_id=tid,
+        outcome=outcome,
+        evidence="A signature is missing",
+    )
+    for _ in range(2):
+        app.post(BASE + "report", json=report).raise_for_status()
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    assert [r["external_id"] for r in sent] == ["maker", "requester"]
+    event = sent[-1]["event"]
+    assert event["data"]["role"] == "handback"
+    assert event["data"]["evidence"] == report["evidence"]
+    assert conductor.active(db, config, "adapter", event, "requester")
+    assert not conductor.active(db, config, "adapter", event, "maker")
+    app.post(BASE + "report", json=dict(report, outcome="completed")).raise_for_status()
+    assert not conductor.active(db, config, "adapter", event, "requester")
+
+
+@pytest.mark.parametrize("status", ["COMPLETED", "FAILED", "TERMINATED"])
+def test_recovery_returns_terminal_outcome_once_except_cancel(adapter, status):
+    app, db, config, flow, sent = adapter
+    app.post(BASE + "start", json=START).raise_for_status()
+    claim(flow, "draft__1")
+    flow["status"] = status
+    flow["tasks"][0].update(status=status, outputData={"evidence": "result"})
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    if status == "TERMINATED":
+        assert not sent
+        return
+    assert len(sent) == 1 and sent[0]["external_id"] == "requester"
+    data = sent[0]["event"]["data"]
+    assert data["root_workflow_id"] == "wf1"
+    assert data["outcome"] == status.lower()
+    assert data["evidence"] == "result"
+
+
 def test_isolation_and_cancel(adapter):
     app, db, c, flow, sent = adapter
     assert (
@@ -383,7 +431,7 @@ def test_restricted_template_versions(adapter):
     step = dict(name="write", role="assignee", instruction="Draft a report")
     child = dict(name="attach", role="subworkflow", workflow="report")
     assert save(app, "report", [step], actor_id="maker").status_code == 403
-    assert save(app, "document", [step]).status_code == 403
+    assert save(app, "document", [step]).status_code == 409
     for steps in (
         [step, step],
         [dict(step, script="ignored")],
@@ -401,8 +449,14 @@ def test_restricted_template_versions(adapter):
     assert save(app, "report", [step], version=2).status_code == 409
     save(app, "receipt", [child]).raise_for_status()
     save(app, "report", [dict(step, role="requester")], version=1).raise_for_status()
-    assert save(app, "folder", [dict(child, workflow="receipt")]).status_code == 422
-    first, parent, update = config["_definitions"]
+    save(app, "folder", [dict(child, workflow="receipt")]).raise_for_status()
+    first, parent, update, outer = config["_definitions"]
+    assert outer["tasks"][0]["subWorkflowParam"] == dict(name="receipt", version=1)
+    # A cycle through an older pinned version of the same name is still a cycle.
+    assert (
+        save(app, "report", [dict(child, workflow="folder")], version=2).status_code
+        == 422
+    )
     assert first["tasks"][0]["type"] == "SIMPLE" and update["version"] == 2
     assert parent["tasks"][0]["subWorkflowParam"] == dict(name="report", version=1)
 
@@ -561,3 +615,313 @@ def test_recover_existing_definition_without_overwrite(adapter, monkeypatch, mis
             result.status_code == 409 and result.json()["code"] == "definition_conflict"
         )
         assert len(app.post(BASE + "list", json=START).json()["templates"]) == 1
+
+
+def test_configured_version_replays_legacy_start_and_recovers_only_root(
+    adapter, monkeypatch
+):
+    app, db, config, flow, sent = adapter
+    original = conductor._api
+
+    def interrupted(c, method, path, **kwargs):
+        result = original(c, method, path, **kwargs)
+        if method == "POST" and path == "workflow":
+            raise httpx.ReadTimeout("lost")
+        if "/correlated/" in path:
+            raise httpx.ConnectError("unavailable")
+        return result
+
+    monkeypatch.setattr(conductor, "_api", interrupted)
+    assert app.post(BASE + "start", json=START).status_code == 503
+
+    def recovered(c, method, path, **kwargs):
+        if "/correlated/" in path:
+            return [
+                dict(flow, workflowId="child", parentWorkflowId="wf1"),
+                deepcopy(flow),
+            ]
+        return original(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", recovered)
+    save(
+        app, "document", [dict(name="new_step", role="requester")], version=1
+    ).raise_for_status()
+    assert app.post(BASE + "list", json=START).json()["templates"][0]["version"] == 2
+    assert (
+        app.post(BASE + "start", json=START).raise_for_status().json()["version"] == 1
+    )
+    claim(flow, "draft__2")
+    conductor.tick(db, config, recover=True)
+    assert sent[0]["external_id"] == "maker"
+    assert sent[0]["event"]["data"]["step"] == "draft"
+    with monkeypatch.context() as patch:
+        patch.setitem(flow, "correlationId", "wrong")
+        assert app.post(BASE + "start", json=START).status_code == 409
+    flow["workflowVersion"] = 2
+    assert app.post(BASE + "start", json=START).status_code == 404
+
+
+def test_configured_name_new_version_uses_generated_step_names(adapter):
+    app, db, config, flow, sent = adapter
+    save(
+        app, "document", [dict(name="draft__2", role="requester")], version=1
+    ).raise_for_status()
+    assert (
+        app.post(BASE + "start", json=START).raise_for_status().json()["version"] == 2
+    )
+    claim(flow, "draft__2")
+    conductor.tick(db, config, recover=True)
+    assert sent[0]["external_id"] == "requester"
+    assert sent[0]["event"]["data"]["step"] == "draft__2"
+
+
+def test_nested_template_depth_includes_configured_leaf(adapter):
+    app, _, config, _, _ = adapter
+    previous = "document"
+    for depth in range(2, 8):
+        name = f"level_{depth}"
+        response = save(
+            app, name, [dict(name="inner", role="subworkflow", workflow=previous)]
+        )
+        if depth <= 6:
+            response.raise_for_status()
+        else:
+            assert response.status_code == 422
+        previous = name
+    assert len(config["_definitions"]) == 5
+
+
+def claimed_descendants(monkeypatch, root, middle_name, leaf_step):
+    flows = {"wf1": root}
+    parent = root
+    for wid, name, ref in [
+        ("middle", middle_name, "inner"),
+        ("leaf", "document", leaf_step),
+    ]:
+        tid = claim(parent, ref)
+        parent["tasks"][-1].update(taskType="SUB_WORKFLOW", subWorkflowId=wid)
+        flows[wid] = dict(
+            deepcopy(root),
+            workflowId=wid,
+            workflowName=name,
+            parentWorkflowId=parent["workflowId"],
+            parentWorkflowTaskId=tid,
+            tasks=[],
+        )
+        parent = flows[wid]
+    claim(parent, "draft__1")
+    original = conductor._api
+
+    def nested(c, method, path, **kwargs):
+        if path.startswith("workflow/"):
+            return deepcopy(flows[path.split("/")[1]])
+        if path.startswith("tasks/poll/"):
+            return None
+        return original(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", nested)
+    return flows["middle"], flows["leaf"]
+
+
+def test_native_grandchild_requires_every_ancestor(adapter, monkeypatch):
+    app, db, config, root, sent = adapter
+    for name, child in [("folder", "document"), ("bundle", "folder")]:
+        save(
+            app, name, [dict(name="inner", role="subworkflow", workflow=child)]
+        ).raise_for_status()
+    for name in ("document", "folder"):
+        save(
+            app, name, [dict(name="changed", role="requester")], version=1
+        ).raise_for_status()
+    app.post(BASE + "start", json=dict(START, name="bundle")).raise_for_status()
+    middle, parent = claimed_descendants(monkeypatch, root, "folder", "inner")
+    for item, field, bad in (
+        (root, "status", "TERMINATED"),
+        (root["tasks"][0], "status", "COMPLETED"),
+        (root["tasks"][0], "subWorkflowId", "wrong"),
+        (root["tasks"][0], "workflowInstanceId", "wrong"),
+        (middle, "parentWorkflowTaskId", "wrong"),
+        (middle, "parentWorkflowId", "leaf"),
+        (middle, "workflowVersion", 2),
+        (middle, "correlationId", "different"),
+        (middle["input"], "requester_id", "other"),
+        (parent, "workflowVersion", 2),
+        (parent["input"], "brief", "changed"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(item, field, bad)
+            with pytest.raises(conductor.Error):
+                conductor._read(db, config["conductor"], "leaf")
+    assert not sent
+    bound = conductor._read(db, config["conductor"], "leaf")
+    assert bound["_root_id"] == "wf1"
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+    assert len(sent) == 1 and sent[0]["external_id"] == "maker"
+    assert sent[0]["event"]["data"]["workflow_id"] == "leaf"
+    report = dict(
+        actor_id="maker",
+        workflow_id="leaf",
+        task_id=parent["tasks"][0]["taskId"],
+        outcome="blocked",
+        evidence="Input needed",
+    )
+    app.post(BASE + "report", json=report).raise_for_status()
+    dispatch.sweep(db, config)
+    assert len(sent) == 2 and sent[-1]["external_id"] == "requester"
+    assert sent[-1]["event"]["data"]["root_workflow_id"] == "wf1"
+    status = app.post(
+        BASE + "status", json=dict(actor_id="requester", workflow_id="wf1")
+    ).json()
+    assert status["steps"][0]["outcome"] == "blocked"
+    assert status["steps"][0]["evidence"] == "Input needed"
+
+
+def test_bound_route_uses_only_the_selected_child(adapter, monkeypatch):
+    app, db, config, root, sent = adapter
+    c = config["conductor"]
+    c["assignees"] = ["maker", "other", "missing", "requester"]
+    step = dict(
+        name="proof",
+        role="subworkflow",
+        workflow="document",
+        when="full",
+        assignee="editor",
+        requester="assignee",
+    )
+    for bad in (
+        dict(step, when="bad key"),
+        dict(step, assignee="bad key"),
+        dict(step, requester="other"),
+        {k: v for k, v in step.items() if k != "assignee"},
+        dict(name="direct", role="requester", when="full"),
+    ):
+        assert save(app, "choice", [bad]).status_code == 422
+    save(
+        app,
+        "choice",
+        [
+            step,
+            dict(name="quick", role="subworkflow", workflow="document", when="short"),
+        ],
+    ).raise_for_status()
+    save(
+        app, "packet", [dict(name="inner", role="subworkflow", workflow="choice")]
+    ).raise_for_status()
+    switch = config["_definitions"][0]["tasks"][0]
+    assert switch["type"] == "SWITCH" and switch["evaluatorType"] == "value-param"
+    assert switch["inputParameters"] == {"route": "${workflow.input.route}"}
+    sub = switch["decisionCases"]["full"][0]
+    assert sub["type"] == "SUB_WORKFLOW"
+    assert sub["inputParameters"] == dict(
+        brief="${workflow.input.brief}",
+        acceptance="${workflow.input.acceptance}",
+        requester_id="${workflow.input.assignee_id}",
+        assignee_id="${workflow.input.bindings.editor}",
+    )
+    data = dict(START, name="packet", route="full", bindings={"editor": "other"})
+    assert app.post(BASE + "start", json=data).status_code == 403
+    c["requesters"].append("maker")
+    for bad in (
+        dict(START, name="packet"),
+        dict(data, route="other"),
+        dict(data, route="short"),
+        dict(data, bindings={}),
+        dict(data, bindings={"editor": 123}),
+    ):
+        assert app.post(BASE + "start", json=bad).status_code == 422
+    for invalid in ("maker", "requester", "missing", "unknown"):
+        assert (
+            app.post(
+                BASE + "start", json=dict(data, bindings={"editor": invalid})
+            ).status_code
+            == 403
+        )
+    assert not root
+    response = app.post(BASE + "start", json=data).raise_for_status().json()
+    assert app.post(BASE + "start", json=data).json() == response
+    assert (
+        app.post(
+            BASE + "start", json=dict(data, route="short", bindings={})
+        ).status_code
+        == 409
+    )
+    middle, leaf = claimed_descendants(monkeypatch, root, "choice", "proof")
+    middle["tasks"].insert(
+        0, dict(taskId="route", taskType="SWITCH", status="COMPLETED")
+    )
+    leaf["input"] = dict(
+        requester_id="maker",
+        assignee_id="other",
+        brief=data["brief"],
+        acceptance=data["acceptance"],
+    )
+    for item, field, bad in (
+        (middle["tasks"][-1], "referenceTaskName", "quick"),
+        (middle["input"], "route", "short"),
+        (leaf["input"], "assignee_id", "requester"),
+        (leaf["input"], "requester_id", "requester"),
+        (leaf["input"], "route", "full"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(item, field, bad)
+            with pytest.raises(conductor.Error, match="unbound_child"):
+                conductor._read(db, c, "leaf")
+    bound = conductor._read(db, c, "leaf")
+    assert bound["_root_requester"] == "requester"
+    assert bound["_parent"]["workflowId"] == "middle"
+    conductor.tick(db, config, recover=True)
+    assert [entry["external_id"] for entry in sent] == ["other"]
+    blocked = dict(
+        actor_id="other",
+        workflow_id="leaf",
+        task_id=leaf["tasks"][0]["taskId"],
+        outcome="blocked",
+        evidence="Missing file",
+    )
+    app.post(BASE + "report", json=blocked).raise_for_status()
+    dispatch.sweep(db, config)
+    assert [entry["external_id"] for entry in sent] == ["other", "requester"]
+
+
+def test_route_does_not_require_unused_binding_or_allow_shared_ids(adapter):
+    app, _, config, flow, _ = adapter
+    c = config["conductor"]
+    c["assignees"] = ["maker", "other"]
+    step = dict(
+        name="first",
+        role="subworkflow",
+        workflow="document",
+        when="full",
+        assignee="first",
+    )
+    save(
+        app,
+        "choice",
+        [
+            step,
+            dict(step, name="second", assignee="second"),
+            dict(name="short", role="subworkflow", workflow="document", when="short"),
+        ],
+    ).raise_for_status()
+    data = dict(
+        START,
+        name="choice",
+        route="full",
+        bindings={"first": "other", "second": "other"},
+    )
+    assert app.post(BASE + "start", json=data).status_code == 403
+    app.post(
+        BASE + "start", json=dict(START, name="choice", route="short")
+    ).raise_for_status()
+    assert flow["input"]["route"] == "short"
+
+
+def test_route_cannot_silently_skip_all_steps_in_a_selected_child(adapter):
+    app, _, _, flow, sent = adapter
+    step = dict(name="part", role="subworkflow", workflow="document", when="new")
+    save(app, "chapter", [step]).raise_for_status()
+    save(app, "book", [dict(step, workflow="chapter", when="edit")]).raise_for_status()
+    response = app.post(BASE + "start", json=dict(START, name="book", route="edit"))
+    assert response.status_code == 422
+    assert not flow and not sent

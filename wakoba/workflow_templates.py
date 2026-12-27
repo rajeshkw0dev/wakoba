@@ -9,8 +9,76 @@ import httpx
 from .common import Error
 from .store import transaction
 
+MAX_DEPTH = 6
 _FIELDS = ("brief", "acceptance", "requester_id", "assignee_id")
 _NAME = re.compile("[a-z][a-z0-9_]{0,62}")
+
+
+def is_builtin(c, template):
+    return template["name"] == c["name"] and template["version"] == 1
+
+
+def _check_lineage(versions, name, version, ancestors):
+    if name in ancestors or len(ancestors) >= MAX_DEPTH:
+        raise Error(422, "invalid_subworkflow")
+    for step in versions[name][version]["steps"]:
+        if step["role"] == "subworkflow":
+            _check_lineage(
+                versions, step["workflow"], step["workflow_version"], ancestors | {name}
+            )
+
+
+def child_inputs(step, inputs):
+    result = inputs.copy()
+    if "requester" in step:
+        result["requester_id"] = inputs["assignee_id"]
+    if "assignee" in step:
+        owner = inputs.get("bindings", {}).get(step["assignee"])
+        if not owner:
+            raise Error(422, "invalid_bindings")
+        result["assignee_id"] = owner
+    return result
+
+
+def controls(versions, template, inputs=None, requesters=()):
+    """Follow the pinned tree, skipping branches excluded by the chosen route."""
+    if inputs is not None and all(
+        "when" in step and step["when"] != inputs.get("route")
+        for step in template["steps"]
+    ):
+        raise Error(422, "invalid_route")
+    routes, bindings = set(), set()
+    for step in template["steps"]:
+        if step["role"] != "subworkflow":
+            continue
+        if "when" in step:
+            routes.add(step["when"])
+            if inputs is not None and inputs.get("route") != step["when"]:
+                continue
+        if "assignee" in step:
+            bindings.add(step["assignee"])
+        child = versions[step["workflow"]][step["workflow_version"]]
+        target = child_inputs(step, inputs) if inputs is not None else None
+        if target and (
+            target["requester_id"] not in requesters
+            or target["requester_id"] == target["assignee_id"]
+        ):
+            raise Error(403, "start_forbidden")
+        nested_routes, nested_bindings = controls(versions, child, target, requesters)
+        routes.update(nested_routes)
+        bindings.update(nested_bindings)
+    return routes, bindings
+
+
+def fields(versions, template):
+    # Legacy child definitions accept only the four original inputs.
+    routes, bindings = controls(versions, template)
+    result = list(_FIELDS)
+    if routes:
+        result.append("route")
+    if bindings:
+        result.append("bindings")
+    return result
 
 
 def catalog(database, c):
@@ -69,7 +137,16 @@ def _normalized(definition):
         permissive=False,
         startDelay=0,
     )
-    result["tasks"] = [{**defaults, **task} for task in definition["tasks"]]
+
+    def normalize(task):
+        item = defaults | task
+        item["decisionCases"] = {
+            case: [normalize(child) for child in tasks]
+            for case, tasks in item["decisionCases"].items()
+        }
+        return item
+
+    result["tasks"] = [normalize(task) for task in definition["tasks"]]
     return result
 
 
@@ -97,8 +174,6 @@ def publish(database, c, actor, key, body, api):
     if actor not in c.get("admins", []):
         raise Error(403, "save_forbidden")
     name = _name(body.get("name"))
-    if name == c["name"]:
-        raise Error(403, "reserved_name")
     spec = {
         k: v for k, v in body.items() if k not in ("actor_id", "run_id", "session_id")
     }
@@ -142,6 +217,9 @@ def publish(database, c, actor, key, body, api):
             "role",
             "instruction",
             "workflow",
+            "when",
+            "assignee",
+            "requester",
         }:
             raise Error(422, "invalid_step")
         step = raw.copy()
@@ -161,26 +239,45 @@ def publish(database, c, actor, key, body, api):
         role = step.get("role")
         if role == "subworkflow":
             child = _name(step.get("workflow"))
-            if child in (name, c["name"]) or child not in versions:
+            if child not in versions:
                 raise Error(422, "invalid_subworkflow")
             version = max(versions[child])
-            if any(
-                s["role"] == "subworkflow" for s in versions[child][version]["steps"]
-            ):
-                raise Error(422, "nested_subworkflow")
+            _check_lineage(versions, child, version, {name})
             step["workflow_version"] = version
-            tasks.append(
-                dict(
-                    name=child,
-                    type="SUB_WORKFLOW",
-                    taskReferenceName=ref,
-                    subWorkflowParam=dict(name=child, version=version),
-                    inputParameters={
-                        field: "${workflow.input." + field + "}" for field in _FIELDS
-                    },
+            inputs = {
+                key: "${workflow.input." + key + "}"
+                for key in fields(versions, versions[child][version])
+            }
+            if "assignee" in step:
+                inputs["assignee_id"] = (
+                    "${workflow.input.bindings." + _name(step["assignee"]) + "}"
                 )
+            if "requester" in step:
+                if step["requester"] != "assignee" or "assignee" not in step:
+                    raise Error(422, "invalid_requester")
+                inputs["requester_id"] = "${workflow.input.assignee_id}"
+            task = dict(
+                name=child,
+                type="SUB_WORKFLOW",
+                taskReferenceName=ref,
+                subWorkflowParam=dict(name=child, version=version),
+                inputParameters=inputs,
             )
-        elif role in ("requester", "assignee", "approval") and "workflow" not in step:
+            if "when" in step:
+                task = dict(
+                    name="switch",
+                    type="SWITCH",
+                    taskReferenceName="_" + ref,
+                    evaluatorType="value-param",
+                    expression="route",
+                    inputParameters={"route": "${workflow.input.route}"},
+                    decisionCases={_name(step["when"]): [task]},
+                    defaultCase=[],
+                )
+            tasks.append(task)
+        elif role in ("requester", "assignee", "approval") and not (
+            {"workflow", "when", "assignee", "requester"} & step.keys()
+        ):
             tasks.append(
                 dict(
                     name=c["task"],

@@ -55,7 +55,7 @@ transport retries. Keys for starts must be stable and unique per request.
 |---|---|---|
 | `list` | None | Configured participants and admins |
 | `save` | `name`, `description`, `steps`, current `version` for edits | Configured admins |
-| `start` | `name`, `brief`, `acceptance`, optional `assignee_id` | Configured requesters |
+| `start` | `name`, `brief`, `acceptance`, optional `assignee_id`, `route`, `bindings` | Configured requesters |
 | `status` | `workflow_id` | Participants in that instance and admins |
 | `report` | `workflow_id`, `task_id`, `outcome`, `evidence` | Current step owner |
 | `cancel` | `workflow_id` | Original requester and admins |
@@ -79,7 +79,8 @@ requires separate handling by the runtime.
 Add an `assignees` list of external IDs to allow a choice per start. Without that
 list, only the configured `assignee_id` is eligible. A missing choice uses
 the configured default. Requester and assignee must be distinct, enrolled,
-available participants. The chosen pair stays fixed for the instance.
+available participants. The chosen pair stays fixed for the instance unless
+a published child step explicitly selects a different pair at its boundary.
 
 An admin can save a reusable sequence. For example, this body publishes
 a document workflow that includes a human decision.
@@ -100,16 +101,44 @@ a document workflow that includes a human decision.
 Use 1–12 steps with unique lowercase names, optional instructions of up to
 1,000 characters and a description of up to 500 characters. Supply the current
 version to publish an update. Existing instances keep their version. The
-configured definition is reserved. A `subworkflow` step takes a `workflow` field
-naming another published template with no children. The parent waits for that
-specific version and exposes its `child_workflow_id`. Wakoba checks the native
-parent and child links and the original start before dispatching.
+configured definition is version 1. Publishing version 2 preserves existing runs.
+A `subworkflow` step names a published template in `workflow`. Saving pins the
+child version. The parent waits for that version and exposes its
+`child_workflow_id`. Up to six levels including the root are supported. A
+template cannot appear in its own ancestry.
+
+By default each child inherits the requester and assignee. For example,
+the following steps select one preparation path, then ask a separate reviewer
+to check the result for the author.
+
+```json
+[
+  {"name":"new_copy","role":"subworkflow","workflow":"draft","when":"new"},
+  {"name":"edit_copy","role":"subworkflow","workflow":"edit","when":"revision"},
+  {"name":"check","role":"subworkflow","workflow":"review","requester":"assignee","assignee":"reviewer"}
+]
+```
+
+Start with a matching `route` such as `new` and `bindings` such as
+`{"reviewer":"agent_c"}`. Use exactly the names required on the selected path.
+Each name identifies a distinct eligible coworker other than the original
+pair. Use the same name to reuse a coworker. Conductor runs matching branches
+and all unconditional steps. Wakoba verifies the chosen route, owners, pinned
+versions and both directions of each parent link before dispatch.
 
 A failed step stops a generated sequence. An approval goes to the requester.
 The bridge must strip any model-supplied `human_approved` value. Supply
 `human_approved: true` with `completed` or `human_approved: false` with `failed`
 only after an authenticated human decision for that exact task. The resulting
 outcome is `approved` or `declined`. Use `needs_approval` while waiting.
+
+Conductor returns child results to the parent automatically. The next worker
+receives the previous result, including across a child boundary. A blocked or
+approval-needed report from another worker sends the original requester a
+`handback` with the exact task, evidence and root ID. This notice leaves the
+task open. Final results return once to the requester, except for cancellation
+or a final task the requester already completed. Handbacks are notifications
+only. Never report against them or start replacement work on receipt.
 
 ## Recovery
 
