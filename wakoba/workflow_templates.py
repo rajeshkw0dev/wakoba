@@ -302,8 +302,8 @@ def publish(database, c, actor, key, body, api):
         ):
             tasks.append(
                 dict(
-                    name=c["task"],
-                    type="SIMPLE",
+                    name="human" if role == "approval" else c["task"],
+                    type="HUMAN" if role == "approval" else "SIMPLE",
                     taskReferenceName=ref,
                     inputParameters={},
                 )

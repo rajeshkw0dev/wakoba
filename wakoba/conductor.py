@@ -146,6 +146,10 @@ def _bind(database, c, flow, *, lineage=(), root_cid=None):
         raise Error(403, "invalid_lineage")
     if root_cid is not None and (cid != root_cid or flow.get("parentWorkflowId")):
         raise Error(409, "workflow_mismatch")
+    if flow["workflowName"] == "resolve_blocker" and "source_task" in inputs:
+        if lineage or root_cid is not None:
+            raise Error(403, "unbound_resolution")
+        return _bind_resolution(database, c, flow)
     version = flow.get("workflowVersion")
     versions = workflow_templates.catalog(database, c)
     template = versions.get(flow["workflowName"], {}).get(version)
@@ -339,6 +343,9 @@ def _steps(c, flow):
     native = {"subworkflow": "SUB_WORKFLOW"}
     if not workflow_templates.is_builtin(c, flow["_template"]):
         native["wait"] = "WAIT"
+    # Previously published approvals used the configured worker task.
+    if "_owners" in flow or any(t["taskType"] == "HUMAN" for t in flow["tasks"]):
+        native["approval"] = "HUMAN"
     for task in flow["tasks"]:
         if task["taskType"] != c["task"] and task["taskType"] not in native.values():
             continue
@@ -350,6 +357,9 @@ def _steps(c, flow):
         step = next((s for s in flow["_template"]["steps"] if s["name"] == name), None)
         if not step or task["taskType"] != native.get(step["role"], c["task"]):
             raise Error(409, "unknown_step")
+        if "_owners" in flow:
+            yield task, step, flow["_owners"][name]
+            continue
         if step["role"] == "wait":
             yield task, step, "conductor"
             continue
@@ -384,7 +394,17 @@ def _save_note(db, task_id, note):
 
 
 def _followup(
-    db, config, flow, task, step, owner, evidence, *, recheck=False, watch=None
+    db,
+    config,
+    flow,
+    task,
+    step,
+    owner,
+    evidence,
+    *,
+    recheck=False,
+    watch=None,
+    resolved=None,
 ):
     """One durable correction per task or failed watch, independent of wording."""
     from .dispatch import admit_handback
@@ -393,6 +413,8 @@ def _followup(
     action = ("recheck-" if recheck else "repair-") + _digest(
         [flow["workflowId"], tid, watch]
     )
+    if resolved:
+        action = "resume-" + resolved["id"]
     role = "recheck" if recheck else "repair"
     instruction = (
         "Independently verify the correction before accepting the original step. "
@@ -400,6 +422,11 @@ def _followup(
         else "Resolve the reported problem within your permissions. Check existing effects first. "
         "Never repeat an operation blindly or bypass approval. Report fresh evidence on this task. "
     )
+    if resolved:
+        instruction = (
+            "Input request answered. Check each outcome. Keep unresolved work blocked. Continue this step only when safe. "
+            + instruction
+        )
     if watch:
         instruction += "Attach a replacement watch for this check. Only an external result can pass it. "
     elif not recheck and owner != flow["input"][step["role"] + "_id"]:
@@ -423,6 +450,9 @@ def _followup(
     prior = _note(db, tid)
     if prior.get("action") == action:
         return
+    if resolved:
+        note["resolved"] = resolved["correlation"]
+        note["pending"] = True
     data = dict(
         **{k: v for k, v in note.items() if k != "pending"},
         workflow_id=flow["workflowId"],
@@ -487,6 +517,11 @@ def _view(database, c, flow):
             steps.append(
                 dict(
                     task_id=tid,
+                    **(
+                        {"child_workflow_id": report["resolution"]["id"]}
+                        if report.get("resolution", {}).get("id")
+                        else {}
+                    ),
                     **step,
                     **(
                         {"child_workflow_id": task["subWorkflowId"]}
@@ -505,7 +540,7 @@ def _view(database, c, flow):
     for (task, _, _), item in zip(_steps(c, flow), steps, strict=True):
         if (
             flow["status"] == "RUNNING"
-            and item.get("child_workflow_id")
+            and task.get("subWorkflowId")
             and item["status"] == "IN_PROGRESS"
         ):
             child = _view(database, c, _child(database, c, flow, task))
@@ -605,7 +640,11 @@ def _sync_notice(db, config, flow, task, step, note):
 
 def _finish(database, config, flow):
     # Conductor already resumes parents. Only the root has a final handback.
-    if flow.get("parentWorkflowId") or flow["status"] in ("RUNNING", "PAUSED"):
+    if (
+        "_owners" in flow
+        or flow.get("parentWorkflowId")
+        or flow["status"] in ("RUNNING", "PAUSED")
+    ):
         return
     with transaction(database, True) as db:
         changed = db.execute(
@@ -633,6 +672,300 @@ def _next_wait(flow, step):
     index = steps.index(step) + 1
     if index < len(steps) and steps[index]["role"] == "wait":
         return steps[index]["event"]
+
+
+def request_resolution(
+    database, config, flow, task, report, dependencies, *, decision=False
+):
+    """Admit one Conductor execution without completing or reassigning the source."""
+    c = config["conductor"]
+    owner, tid = report["owner_id"], task["taskId"]
+    if (
+        decision is True
+        and report["outcome"] == "needs_approval"
+        and dependencies is None
+    ):
+        requests = [
+            dict(
+                name="decision",
+                role="approval",
+                owner_id=owner,
+                instruction="Decide the specific request below. No other action is authorized.",
+            )
+        ]
+    elif (
+        decision is False
+        and report["outcome"] == "blocked"
+        and isinstance(dependencies, list)
+        and 1 <= len(dependencies) <= 4
+    ):
+        eligible = set(_participants(database, config)) & set(_assignees(c))
+        eligible.difference_update([owner, *c.get("admins", [])])
+        requests = []
+        for dep in dependencies:
+            if (
+                not isinstance(dep, dict)
+                or set(dep) != {"owner_id", "instruction"}
+                or not isinstance(dep["owner_id"], str)
+                or dep["owner_id"] not in eligible
+                or len(_text(dep, "instruction")) > 1000
+            ):
+                raise Error(422, "invalid_dependency")
+            eligible.remove(dep["owner_id"])
+            requests.append(
+                dict(name=f"input_{len(requests) + 1}", role="assignee", **dep)
+            )
+    else:
+        raise Error(422, "invalid_resolution")
+
+    cid = _digest([flow["workflowId"], tid, report, requests])
+    gate = dict(correlation=cid, requests=requests, source=flow["workflowId"])
+    with transaction(database, True) as db:
+        note = _note(db, tid)
+        if cid in (note.get("resolved"), note.get("resolution", {}).get("correlation")):
+            return
+        if (
+            "resolution" in note
+            or note.get("owner_id", owner) != owner
+            or flow["status"] != "RUNNING"
+            or task["status"] != "IN_PROGRESS"
+            or not any(
+                t["taskId"] == tid
+                and note.get("owner_id", assigned) == owner
+                and s["role"] in ("assignee", "requester")
+                for t, s, assigned in _steps(c, flow)
+            )
+        ):
+            raise Error(409, "resolution_pending")
+        prior = note.copy()
+        note.update(report, resolution=gate, pending=False)
+        note.pop("reminder", None)
+        note.pop("notice", None)
+        _save_note(db, tid, note)
+
+    tasks = [
+        dict(
+            name="human" if decision else c["task"],
+            type="HUMAN" if decision else "SIMPLE",
+            taskReferenceName=req["name"],
+            inputParameters={},
+        )
+        for req in requests
+    ]
+    if len(tasks) > 1:
+        tasks = [
+            dict(
+                name="fork",
+                type="FORK_JOIN",
+                taskReferenceName="fork_inputs",
+                forkTasks=[[t] for t in tasks],
+                inputParameters={},
+            ),
+            dict(
+                name="join",
+                type="JOIN",
+                taskReferenceName="join_inputs",
+                joinOn=[req["name"] for req in requests],
+                inputParameters={},
+            ),
+        ]
+    definition = dict(
+        name="resolve_blocker",
+        version=1,
+        schemaVersion=2,
+        restartable=False,
+        ownerEmail="workflows@example.com",
+        tasks=tasks,
+    )
+    # An ambiguous POST is recovered by correlation. Never replay a start.
+    try:
+        wid = _api(
+            c,
+            "POST",
+            "workflow",
+            json=dict(
+                name=definition["name"],
+                version=1,
+                correlationId=cid,
+                workflowDef=definition,
+                input=dict(source_task=tid, source_workflow=flow["workflowId"]),
+            ),
+        )
+    except (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        if (
+            not isinstance(exc, httpx.HTTPStatusError)
+            or not exc.response.is_server_error
+        ):
+            with transaction(database, True) as db:
+                _save_note(db, tid, prior)
+        raise
+    if wid:
+        validate("Id", wid)
+        gate["id"] = wid
+        with transaction(database, True) as db:
+            _save_note(db, tid, note)
+
+
+def _bind_resolution(database, c, flow):
+    """Only dispatch the exact local request while its original task is live."""
+    inputs = flow["input"]
+    tid = inputs["source_task"]
+    validate("Id", tid)
+    with transaction(database) as db:
+        note = _note(db, tid)
+    gate = note.get("resolution", {})
+    if (
+        not gate
+        or gate.get("id") != flow["workflowId"]
+        or gate["correlation"] != flow["correlationId"]
+        or flow.get("parentWorkflowId")
+        or flow.get("workflowVersion") != 1
+    ):
+        raise Error(403, "unbound_resolution")
+    # This execution is separate from the template tree. Bind its original
+    # workflow before traversing the full, possibly maximum-depth ancestry.
+    if (
+        gate["source"] != inputs["source_workflow"]
+        or gate["source"] == flow["workflowId"]
+    ):
+        raise Error(403, "unbound_resolution")
+    source = _read(database, c, gate["source"])
+    if (
+        "_owners" in source
+        or source["status"] != "RUNNING"
+        or not any(
+            t["taskId"] == tid and t["status"] == "IN_PROGRESS"
+            for t, _, _ in _steps(c, source)
+        )
+    ):
+        raise Error(409, "step_inactive")
+    requests = gate["requests"]
+    flow["_owners"] = {r["name"]: r["owner_id"] for r in requests}
+    flow["_template"] = dict(
+        name=flow["workflowName"],
+        version=1,
+        steps=[{k: v for k, v in req.items() if k != "owner_id"} for req in requests],
+    )
+    flow["_root_id"] = source["_root_id"]
+    flow["_root_requester"] = source["_root_requester"]
+    flow["input"] = dict(
+        requester_id=note["owner_id"],
+        assignee_id=requests[0]["owner_id"],
+        brief=note["evidence"],
+        acceptance="Return only the requested evidence. Do not perform the original task.",
+        source_workflow=source["workflowId"],
+        source_task=tid,
+    )
+    return flow
+
+
+def _reconcile_resolution(database, config, flow, task, step, gate):
+    c = config["conductor"]
+    tid = task["taskId"]
+    if not gate.get("id"):
+        rows = _api(
+            c,
+            "GET",
+            "workflow/resolve_blocker/correlated/" + gate["correlation"],
+            params={"includeClosed": "true", "includeTasks": "true"},
+        )
+        if len(rows) != 1 or rows[0]["input"] != dict(
+            source_task=tid, source_workflow=flow["workflowId"]
+        ):
+            with _CHANGE, transaction(database, True) as db:
+                note = _note(db, tid)
+                if note.get("resolution") == gate and note.get("outcome") != "stalled":
+                    note.update(
+                        outcome="stalled",
+                        evidence="Cannot confirm the resolution start. Check Conductor before retrying. "
+                        + note["evidence"],
+                    )
+                    _handback(db, config, flow, task, step, "stalled", note["evidence"])
+                    _save_note(db, tid, note)
+            return
+        with _CHANGE, transaction(database, True) as db:
+            note = _note(db, tid)
+            if note.get("resolution") != gate:
+                return
+            gate["id"] = rows[0]["workflowId"]
+            note["resolution"] = gate
+            note["outcome"] = (
+                "needs_approval"
+                if gate["requests"][0]["role"] == "approval"
+                else "blocked"
+            )
+            _save_note(db, tid, note)
+    child = _read(database, c, gate["id"])
+    if child["status"] == "RUNNING":
+        _dispatch(database, config, child, recover=True)
+        return
+    results = list(_steps(c, child))
+    with _CHANGE:
+        with transaction(database) as db:
+            note = _note(db, tid)
+        if note.get("resolution") != gate:
+            return
+        if child["status"] == "PAUSED":
+            return
+        if child["status"] != "COMPLETED":
+            for t, s, _ in results:
+                output = t.get("outputData") or {}
+                if s["role"] == "approval" and output.get("outcome") == "declined":
+                    _api(
+                        c,
+                        "POST",
+                        "tasks",
+                        json=dict(
+                            workflowInstanceId=flow["workflowId"],
+                            taskId=tid,
+                            status="FAILED_WITH_TERMINAL_ERROR",
+                            outputData=output,
+                        ),
+                    )
+                    return
+            # A failed or timed-out resolver is never treated as consent.
+            with transaction(database, True) as db:
+                note.update(
+                    outcome="stalled",
+                    evidence="Resolution ended without verified inputs. "
+                    + note["evidence"],
+                )
+                note.pop("resolution")
+                note["resolved"] = gate["correlation"]
+                _save_note(db, tid, note)
+                _handback(db, config, flow, task, step, "stalled", note["evidence"])
+            return
+        evidence = []
+        for t, s, owner in results:
+            result = t.get("outputData") or {}
+            expected = (
+                {"approved"}
+                if s["role"] == "approval"
+                else {"completed", "blocked", "failed"}
+            )
+            if (
+                t["status"] != "COMPLETED"
+                or result.get("outcome") not in expected
+                or result.get("owner_id") != owner
+            ):
+                raise Error(409, "unverified_resolution")
+            evidence.append(
+                owner + " (" + result["outcome"] + ") — " + _text(result, "evidence")
+            )
+        if {s["name"] for _, s, _ in results} != set(child["_owners"]):
+            raise Error(409, "incomplete_resolution")
+        with transaction(database, True) as db:
+            _followup(
+                db,
+                config,
+                flow,
+                task,
+                step,
+                note["owner_id"],
+                note["evidence"] + "\n\nReturned inputs:\n" + "\n".join(evidence),
+                recheck=note.get("role") == "recheck",
+                resolved=gate,
+            )
 
 
 def _report(database, config, actor, flow, body):
@@ -668,6 +1001,12 @@ def _report(database, config, actor, flow, body):
             raise Error(403, "human_decision_required")
         outcome = "approved" if approved else "declined"
     report = dict(outcome=outcome, evidence=_text(body, "evidence"), owner_id=actor)
+    if "_owners" in flow and (
+        outcome == "needs_approval"
+        or step["role"] == "approval"
+        and outcome not in ("approved", "declined")
+    ):
+        raise Error(422, "resolver_cannot_approve")
     if outcome == "completed" and (
         is_wait or (actor == owner and _next_wait(flow, step))
     ):
@@ -707,7 +1046,11 @@ def _report(database, config, actor, flow, body):
             (
                 c["source_id"],
                 # A new owner or independent recheck requires its own receipt.
-                tid if actor == owner and note.get("role") != "recheck" else None,
+                tid
+                if actor == owner
+                and note.get("role") != "recheck"
+                and not note.get("resolved")
+                else None,
                 note.get("action"),
                 note.get("reminder"),
             ),
@@ -727,6 +1070,26 @@ def _report(database, config, actor, flow, body):
             not in ("started", "completed")
         ):
             raise Error(409, "start_unconfirmed")
+    if body.get("request_decision") or "dependencies" in body:
+        if (
+            is_wait
+            or step["role"] == "approval"
+            or "_owners" in flow
+            or workflow_templates.is_builtin(c, flow["_template"])
+        ):
+            raise Error(403, "resolution_forbidden")
+        request_resolution(
+            database,
+            config,
+            flow,
+            task,
+            report,
+            body.get("dependencies"),
+            decision=body.get("request_decision", False),
+        )
+        return flow
+    if "resolution" in note:
+        raise Error(409, "resolution_pending")
     if outcome == "completed" and actor != owner:
         # A correction cannot complete an independent decision or an external wait.
         with transaction(database, True) as db:
@@ -752,7 +1115,11 @@ def _report(database, config, actor, flow, body):
         not workflow_templates.is_builtin(c, flow["_template"])
         and step["role"] != "approval"
     )
-    if outcome in ("blocked", "needs_approval") or correctable and outcome == "failed":
+    # A peer can answer that an input is unavailable. Return that fact via
+    # the join, without letting the answer complete the requesting task.
+    if "_owners" not in flow and (
+        outcome in ("blocked", "needs_approval") or correctable and outcome == "failed"
+    ):
         state = "blocked" if outcome == "failed" else outcome
         with transaction(database, True) as db:
             if correctable and outcome != "needs_approval" and "action" not in note:
@@ -789,9 +1156,10 @@ def _report(database, config, actor, flow, body):
                 _save_note(db, tid, updated)
         return flow
     # The configured workflow interprets business outcomes in its own branches.
-    failed = not workflow_templates.is_builtin(c, flow["_template"]) and outcome in (
-        "failed",
-        "declined",
+    failed = outcome == "declined" or (
+        outcome == "failed"
+        and "_owners" not in flow
+        and not workflow_templates.is_builtin(c, flow["_template"])
     )
     wid = flow["workflowId"]
     _api(
@@ -806,6 +1174,19 @@ def _report(database, config, actor, flow, body):
         ),
     )
     return _read(database, c, wid)
+
+
+def _open_resolutions(database, c, flow):
+    for task, step, _ in _steps(c, flow):
+        if task["status"] != "IN_PROGRESS":
+            continue
+        if step["role"] == "subworkflow" and task.get("subWorkflowId"):
+            yield from _open_resolutions(database, c, _child(database, c, flow, task))
+        else:
+            with transaction(database) as db:
+                wid = _note(db, task["taskId"]).get("resolution", {}).get("id")
+            if wid and _read(database, c, wid)["status"] in ("RUNNING", "PAUSED"):
+                yield wid
 
 
 def invoke(database, config, action, key, body):
@@ -832,6 +1213,7 @@ def invoke(database, config, action, key, body):
             flow = _read(database, c, wid)
             requester = flow["_root_requester"]
             if not admin and actor not in (
+                *flow.get("_owners", {}).values(),
                 requester,
                 flow["input"]["requester_id"],
                 flow["input"]["assignee_id"],
@@ -840,10 +1222,17 @@ def invoke(database, config, action, key, body):
             if action == "report":
                 flow = _report(database, config, actor, flow, body)
             elif action == "cancel":
-                if not admin and actor != requester:
+                if "_owners" in flow or (not admin and actor != requester):
                     raise Error(403, "cancel_forbidden")
                 if flow["status"] in ("RUNNING", "PAUSED"):
+                    linked = (
+                        list(_open_resolutions(database, c, flow))
+                        if flow["status"] == "RUNNING"
+                        else []
+                    )
                     _api(c, "DELETE", "workflow/" + wid)
+                    for child_id in linked:
+                        _api(c, "DELETE", "workflow/" + child_id)
                     flow = _read(database, c, wid)
         _finish(database, config, flow)
         return _view(database, c, flow)
@@ -866,6 +1255,7 @@ def active(database, config, source, event, recipient):
             and note.get("action") == data.get("action")
             and data["owner_id"] == recipient
             and note.get("outcome") != "needs_approval"
+            and "resolution" not in note
             and data["root_workflow_id"] == flow["_root_id"]
             and any(
                 t["taskId"] == data["task_id"]
@@ -897,6 +1287,9 @@ def active(database, config, source, event, recipient):
             and item.get("evidence") == data["evidence"]
             for item in _view(database, c, flow)["steps"]
         )
+    with transaction(database) as db:
+        if _note(db, event["id"]).keys() & {"resolution", "resolved"}:
+            return False
     return flow["status"] == "RUNNING" and any(
         t["taskId"] == event["id"]
         and t["status"] == "IN_PROGRESS"
@@ -977,7 +1370,7 @@ def step_activity(database, config, task, step, owner, *, recover_flow=None):
             if _note(db, tid) != note:
                 return "waiting", owner
             if "reminder" in note:
-                evidence = "The owner finished twice without a report. Alert the supervisor once and leave the task open."
+                evidence = "The owner finished twice without a report. Leave the task open for the assigned owner."
                 note.update(outcome="stalled", evidence=evidence, pending=False)
                 _handback(db, config, recover_flow, task, step, "stalled", evidence)
             else:
@@ -1030,6 +1423,12 @@ def _dispatch(database, config, flow, *, recover=False):
                 (sid, config["sources"][sid]["origin"], tid),
             ).fetchone()
         if admitted or step["role"] == "wait":
+            if recover and "_owners" not in flow:
+                with transaction(database) as db:
+                    pending = _note(db, tid).get("resolution")
+                if pending:
+                    _reconcile_resolution(database, config, flow, task, step, pending)
+                    continue
             if recover:
                 step_activity(database, config, task, step, owner, recover_flow=flow)
             continue
@@ -1043,7 +1442,7 @@ def _dispatch(database, config, flow, *, recover=False):
             role=step["role"],
             instruction=step.get("instruction", ""),
             owner_id=owner,
-            previous=previous,
+            previous=None if "_owners" in flow else previous,
         )
         if step["name"] == "approval" and step["role"] != "approval":
             data["instruction"] = (
