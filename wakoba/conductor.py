@@ -732,6 +732,8 @@ def _report(database, config, actor, flow, body):
                 _followup(db, config, flow, task, step, fixer, report["evidence"])
             elif (
                 note.get("evidence") != report["evidence"]
+                # A recheck may cite exactly the evidence it rejected.
+                or (note.get("role") == "recheck" and "outcome" not in note)
                 or outcome == "needs_approval"
                 or (
                     note.get("pending")

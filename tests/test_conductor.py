@@ -500,9 +500,9 @@ def test_repair_returns_once_to_owner_and_resumes_same_task(
     )
 
 
-@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize("rejection", [None, "Still incorrect", "Attachment supplied"])
 def test_repair_by_another_owner_requires_original_owner_to_recheck(
-    adapter, assigned_step, passed
+    adapter, assigned_step, rejection, monkeypatch
 ):
     app, db, config, flow, sent = adapter
     config["conductor"]["repair_roles"] = {"notice": {"draft": "requester"}}
@@ -536,10 +536,11 @@ def test_repair_by_another_owner_requires_original_owner_to_recheck(
     assert app.post(
         BASE + "report", json=dict(fixed, evidence="Self-approved")
     ).status_code in (403, 409)
-    if not passed:
+    if rejection:
         app.post(
-            BASE + "report", json=dict(failed, evidence="Still incorrect")
+            BASE + "report", json=dict(failed, evidence=rejection)
         ).raise_for_status()
+        ended(monkeypatch)
         for _ in range(2):
             conductor.tick(db, config, recover=True)
             dispatch.sweep(db, config)
