@@ -157,7 +157,7 @@ def create_app(config, database):
         shutdown = asyncio.Event()
 
         async def worker():
-            recover = True
+            next_recovery = 0
             while not shutdown.is_set():
                 try:
                     await run_in_threadpool(sweep, database, config)
@@ -165,12 +165,17 @@ def create_app(config, database):
                     logging.getLogger(__name__).exception("Delivery sweep failed")
                 if "conductor" in config:
                     try:
+                        # A nested workflow can finish after the last report, with
+                        # no further task to poll. Reconcile only outstanding roots.
+                        now = asyncio.get_running_loop().time()
+                        recover = now >= next_recovery
                         await run_in_threadpool(
                             conductor.tick, database, config, recover
                         )
-                        recover = False
+                        if recover:
+                            next_recovery = now + 30
                     except Exception:
-                        recover = True
+                        next_recovery = 0
                         logging.getLogger(__name__).exception("Conductor sweep failed")
                 try:
                     await asyncio.wait_for(shutdown.wait(), timeout=3)

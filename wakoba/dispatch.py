@@ -75,6 +75,17 @@ def admit(database, source_id, event, config=None):
     return migration.shadow(database, config, source_id, event, fingerprint, mode)
 
 
+def admit_handback(db, source_id, event):
+    """Keep a workflow return and its causing state change in one transaction."""
+    validate("event", event)
+    identity = source_id, event["source"], event["id"]
+    mode = migration.owner(db, source_id, migration.family(event))
+    if mode == "direct" or (
+        mode == "live" and not migration.claimed(db, source_id, "generic", event)
+    ):
+        _admit_live(db, source_id, event, identity, _fingerprint(event))
+
+
 def _admit_live(db, source_id, event, identity, fingerprint):
     prior = db.execute(
         "SELECT id,fingerprint FROM events WHERE source=? AND origin=? AND incoming=?",

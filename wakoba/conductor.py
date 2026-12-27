@@ -131,22 +131,25 @@ def _list(database, config, actor):
 
 def _identity(c, template, inputs):
     # Keep the existing configured workflow's correlation records readable.
-    if template["name"] == c["name"]:
+    if workflow_templates.is_builtin(c, template):
         return _digest(inputs)
     return json.dumps([template["name"], template["version"], _digest(inputs)])
 
 
-def _bind(database, c, flow, *, root_only=False):
+def _bind(database, c, flow, *, lineage=(), root_cid=None):
     """Only a local start or the exact native child of a local start may dispatch."""
     inputs, cid, wid = flow["input"], flow["correlationId"], flow["workflowId"]
     validate("Id", wid)
-    template = (
-        workflow_templates.catalog(database, c)
-        .get(flow["workflowName"], {})
-        .get(flow.get("workflowVersion", 1))
-    )
+    if wid in lineage or len(lineage) >= workflow_templates.MAX_DEPTH:
+        raise Error(403, "invalid_lineage")
+    if root_cid is not None and (cid != root_cid or flow.get("parentWorkflowId")):
+        raise Error(409, "workflow_mismatch")
+    version = flow.get("workflowVersion")
+    versions = workflow_templates.catalog(database, c)
+    template = versions.get(flow["workflowName"], {}).get(version)
     if (
-        not template
+        type(version) is not int
+        or not template
         or inputs["requester_id"] not in c["requesters"]
         or inputs["assignee_id"] not in _assignees(c)
         or inputs["requester_id"] == inputs["assignee_id"]
@@ -154,59 +157,63 @@ def _bind(database, c, flow, *, root_only=False):
         raise Error(403, "unexpected_workflow")
     flow["_template"] = template
     if parent_id := flow.get("parentWorkflowId"):
-        if root_only:
-            raise Error(403, "nested_subworkflow")
-        parent = _read(database, c, parent_id, root_only=True)
-        task = next(
+        parent = _read(database, c, parent_id, lineage=(*lineage, wid))
+        match = next(
             (
-                t
-                for t in parent["tasks"]
+                (t, step)
+                for t, step, _ in _steps(c, parent)
                 if t["taskId"] == flow.get("parentWorkflowTaskId")
                 and t.get("subWorkflowId") == wid
-                and t["taskType"] == "SUB_WORKFLOW"
+                and step["role"] == "subworkflow"
+                and step["workflow"] == template["name"]
+                and step["workflow_version"] == template["version"]
             ),
             None,
         )
+        if not match:
+            raise Error(403, "unbound_child")
+        task, step = match
+        source = parent["input"]
+        if "when" in step and step["when"] != source.get("route"):
+            raise Error(403, "unbound_child")
+        target = workflow_templates.child_inputs(step, source)
+        expected = {
+            key: target[key] for key in workflow_templates.fields(versions, template)
+        }
         if (
-            not task
-            or parent["input"] != inputs
+            expected != inputs
             or parent["correlationId"] != cid
-            or not any(
-                s["name"] == task["referenceTaskName"]
-                and s.get("workflow") == template["name"]
-                and s.get("workflow_version") == template["version"]
-                for s in parent["_template"]["steps"]
-            )
             or (
                 flow["status"] == "RUNNING"
                 and (parent["status"] != "RUNNING" or task["status"] != "IN_PROGRESS")
             )
         ):
             raise Error(403, "unbound_child")
+        flow["_root_id"] = parent["_root_id"]
+        flow["_root_requester"] = parent["_root_requester"]
+        flow["_parent"] = parent
         return flow
+    if flow.get("parentWorkflowTaskId"):
+        raise Error(403, "unbound_child")
+    flow["_root_id"] = wid
+    flow["_root_requester"] = inputs["requester_id"]
     with transaction(database, True) as db:
         linked = db.execute(
-            """UPDATE workflow_starts SET workflow=?,active=? WHERE correlation=?
+            """UPDATE workflow_starts SET workflow=? WHERE correlation=?
             AND fingerprint=? AND (workflow IS NULL OR workflow=?)""",
-            (
-                wid,
-                flow["status"] in ("RUNNING", "PAUSED"),
-                cid,
-                _identity(c, template, inputs),
-                wid,
-            ),
+            (wid, cid, _identity(c, template, inputs), wid),
         )
         if not linked.rowcount:
             raise Error(404, "workflow_not_found")
     return flow
 
 
-def _read(database, c, wid, *, root_only=False):
+def _read(database, c, wid, *, lineage=(), root_cid=None):
     validate("Id", wid)
     flow = _api(c, "GET", "workflow/" + wid, params={"includeTasks": "true"})
     if flow["workflowId"] != wid:
         raise Error(409, "workflow_mismatch")
-    return _bind(database, c, flow, root_only=root_only)
+    return _bind(database, c, flow, lineage=lineage, root_cid=root_cid)
 
 
 def _recover_start(database, c, cid):
@@ -222,9 +229,10 @@ def _recover_start(database, c, cid):
         f"workflow/{name}/correlated/{cid}",
         params={"includeClosed": "true", "includeTasks": "true"},
     )
-    if len(rows) != 1 or rows[0]["correlationId"] != cid:
+    roots = [row for row in rows if not row.get("parentWorkflowId")]
+    if len(roots) != 1 or roots[0]["correlationId"] != cid:
         raise Error(409, "start_unconfirmed")
-    return _bind(database, c, rows[0], root_only=True)
+    return _bind(database, c, roots[0], root_cid=cid)
 
 
 def _start(database, config, actor, key, body):
@@ -232,7 +240,8 @@ def _start(database, config, actor, key, body):
     assignee = body.get("assignee_id", c["assignee_id"])
     if not isinstance(body.get("name"), str):
         raise Error(422, "invalid_name")
-    versions = workflow_templates.catalog(database, c).get(body["name"])
+    catalog = workflow_templates.catalog(database, c)
+    versions = catalog.get(body["name"])
     if (
         actor not in c["requesters"]
         or not versions
@@ -248,25 +257,51 @@ def _start(database, config, actor, key, body):
         brief=_text(body, "brief"),
         acceptance=_text(body, "acceptance"),
     )
+    route, bindings = body.get("route"), body.get("bindings", {})
+    if "route" in body:
+        if not isinstance(route, str):
+            raise Error(422, "invalid_route")
+        inputs["route"] = route
+    if not isinstance(bindings, dict) or not all(
+        isinstance(v, str) for v in bindings.values()
+    ):
+        raise Error(422, "invalid_bindings")
+    if bindings or route is not None:
+        inputs["bindings"] = bindings
     cid = _digest([actor, key])
     with transaction(database, True) as db:
         prior = db.execute(
             "SELECT * FROM workflow_starts WHERE correlation=?", (cid,)
         ).fetchone()
         if not prior:
-            if assignee not in roster or actor not in roster:
+            routes, required = workflow_templates.controls(
+                catalog, template, inputs, c["requesters"]
+            )
+            if (route is not None or routes) and route not in routes:
+                raise Error(422, "invalid_route")
+            if bindings.keys() != required:
+                raise Error(422, "invalid_bindings")
+            assigned = set(bindings.values())
+            if (
+                len(assigned) != len(bindings)
+                or assigned & {actor, assignee}
+                or not assigned.issubset(_assignees(c))
+            ):
+                raise Error(403, "start_forbidden")
+            if not (assigned | {actor, assignee}).issubset(roster):
                 raise Error(403, "participant_unavailable")
             db.execute(
                 "INSERT INTO workflow_starts VALUES (?,?,NULL,1)",
                 (cid, _identity(c, template, inputs)),
             )
     if prior:
-        if prior["fingerprint"].startswith("["):
-            template = versions.get(json.loads(prior["fingerprint"])[1])
+        # The original configured version used only the digest as fingerprint.
+        saved = prior["fingerprint"]
+        template = versions.get(json.loads(saved)[1] if saved.startswith("[") else 1)
         if not template or prior["fingerprint"] != _identity(c, template, inputs):
             raise Error(409, "idempotency_conflict")
         if prior["workflow"]:
-            return _read(database, c, prior["workflow"])
+            return _read(database, c, prior["workflow"], root_cid=cid)
         return _recover_start(database, c, cid)
     try:
         wid = _api(
@@ -287,7 +322,7 @@ def _start(database, config, actor, key, body):
         pass
     else:
         if wid:
-            return _read(database, c, wid)
+            return _read(database, c, wid, root_cid=cid)
     return _recover_start(database, c, cid)
 
 
@@ -296,7 +331,9 @@ def _steps(c, flow):
         if task["taskType"] not in (c["task"], "SUB_WORKFLOW"):
             continue
         name = task["referenceTaskName"]
-        if flow["workflowName"] == c["name"]:
+        if task.get("workflowInstanceId", flow["workflowId"]) != flow["workflowId"]:
+            raise Error(409, "workflow_mismatch")
+        if workflow_templates.is_builtin(c, flow["_template"]):
             name = re.sub(r"__\d+$", "", name)
         step = next((s for s in flow["_template"]["steps"] if s["name"] == name), None)
         if not step or (step["role"] == "subworkflow") != (
@@ -309,6 +346,16 @@ def _steps(c, flow):
         yield task, step, owner
 
 
+def _child(database, c, flow, task):
+    child = _read(database, c, task["subWorkflowId"])
+    if (
+        child.get("parentWorkflowId") != flow["workflowId"]
+        or child.get("parentWorkflowTaskId") != task["taskId"]
+    ):
+        raise Error(403, "unbound_child")
+    return child
+
+
 def _view(database, c, flow):
     steps = []
     with transaction(database) as db:
@@ -319,7 +366,9 @@ def _view(database, c, flow):
             note = db.execute(
                 "SELECT note FROM workflow_notes WHERE task=?", (tid,)
             ).fetchone()
-            report = task.get("outputData") or (json.loads(note[0]) if note else {})
+            report = task.get("outputData") or {}
+            if note and task["status"] == "IN_PROGRESS":
+                report = json.loads(note[0])
             steps.append(
                 dict(
                     task_id=tid,
@@ -335,12 +384,32 @@ def _view(database, c, flow):
                     **{k: report[k] for k in ("outcome", "evidence") if k in report},
                 )
             )
+    # Follow just the active branch on demand, outside the SQLite transaction.
+    for (task, _, _), item in zip(_steps(c, flow), steps, strict=True):
+        if (
+            flow["status"] == "RUNNING"
+            and item.get("child_workflow_id")
+            and item["status"] == "IN_PROGRESS"
+        ):
+            child = _view(database, c, _child(database, c, flow, task))
+            for sub in child["steps"]:
+                if sub["status"] == "IN_PROGRESS" and sub.get("outcome") in (
+                    "blocked",
+                    "needs_approval",
+                ):
+                    item.update(
+                        outcome=sub["outcome"], evidence=sub.get("evidence", "")
+                    )
     return dict(
         workflow_id=flow["workflowId"],
         name=flow["workflowName"],
         version=flow["_template"]["version"],
+        **({"route": flow["input"]["route"]} if "route" in flow["input"] else {}),
         **(
-            {"parent_workflow_id": flow["parentWorkflowId"]}
+            {
+                "parent_workflow_id": flow["parentWorkflowId"],
+                "root_workflow_id": flow["_root_id"],
+            }
             if flow.get("parentWorkflowId")
             else {}
         ),
@@ -349,6 +418,63 @@ def _view(database, c, flow):
         acceptance=flow["input"]["acceptance"],
         steps=steps,
     )
+
+
+def _event(config, event_id, data):
+    source = config["conductor"]["source_id"]
+    return dict(
+        specversion="1.0",
+        id=event_id,
+        type="generic.event",
+        source=config["sources"][source]["origin"],
+        subject="wakoba.workflow",
+        time=now(),
+        datacontenttype="application/json",
+        data=data,
+    )
+
+
+def _handback(db, config, flow, task, step, outcome, evidence):
+    from .dispatch import admit_handback
+
+    data = dict(
+        role="handback",
+        workflow_id=flow["workflowId"],
+        root_workflow_id=flow["_root_id"],
+        task_id=task["taskId"],
+        name=flow["workflowName"],
+        step=step["name"],
+        owner_id=flow["_root_requester"],
+        outcome=outcome,
+        evidence=evidence,
+    )
+    event = _event(config, "return-" + _digest(data), data)
+    admit_handback(db, config["conductor"]["source_id"], event)
+
+
+def _finish(database, config, flow):
+    # Conductor already resumes parents. Only the root has a final handback.
+    if flow.get("parentWorkflowId") or flow["status"] in ("RUNNING", "PAUSED"):
+        return
+    with transaction(database, True) as db:
+        changed = db.execute(
+            "UPDATE workflow_starts SET active=0 WHERE workflow=? AND active",
+            (flow["workflowId"],),
+        )
+        if not changed.rowcount or flow["status"] == "TERMINATED":
+            return
+        steps = list(_steps(config["conductor"], flow))
+        if not steps:
+            return
+        task, step, _ = steps[-1]
+        # A requester who just verified the outcome already has the result.
+        if step["role"] == "requester" and task["status"] == "COMPLETED":
+            return
+        result = task.get("outputData") or {}
+        outcome = flow["status"].lower()
+        if outcome == "failed" and result.get("outcome") == "declined":
+            outcome = "declined"
+        _handback(db, config, flow, task, step, outcome, result.get("evidence", ""))
 
 
 def _report(database, config, actor, flow, body):
@@ -412,9 +538,14 @@ def _report(database, config, actor, flow, body):
                 "INSERT OR REPLACE INTO workflow_notes VALUES (?,?)",
                 (tid, json.dumps(report)),
             )
+            if actor != flow["_root_requester"]:
+                _handback(db, config, flow, task, step, outcome, report["evidence"])
         return flow
     # The configured workflow interprets business outcomes in its own branches.
-    failed = flow["workflowName"] != c["name"] and outcome in ("failed", "declined")
+    failed = not workflow_templates.is_builtin(c, flow["_template"]) and outcome in (
+        "failed",
+        "declined",
+    )
     wid = flow["workflowId"]
     _api(
         c,
@@ -452,8 +583,12 @@ def invoke(database, config, action, key, body):
         else:
             wid = body.get("workflow_id")
             flow = _read(database, c, wid)
-            requester = flow["input"]["requester_id"]
-            if not admin and actor not in (requester, flow["input"]["assignee_id"]):
+            requester = flow["_root_requester"]
+            if not admin and actor not in (
+                requester,
+                flow["input"]["requester_id"],
+                flow["input"]["assignee_id"],
+            ):
                 raise Error(403, "workflow_forbidden")
             if action == "report":
                 flow = _report(database, config, actor, flow, body)
@@ -463,6 +598,7 @@ def invoke(database, config, action, key, body):
                 if flow["status"] in ("RUNNING", "PAUSED"):
                     _api(c, "DELETE", "workflow/" + wid)
                     flow = _read(database, c, wid)
+        _finish(database, config, flow)
         return _view(database, c, flow)
 
 
@@ -473,6 +609,24 @@ def active(database, config, source, event, recipient):
         return False
     data = event["data"]
     flow = _read(database, c, data["workflow_id"])
+    if data.get("role") == "handback":
+        if (
+            recipient != flow["_root_requester"]
+            or data["owner_id"] != recipient
+            or data["root_workflow_id"] != flow["_root_id"]
+            or event["id"] != "return-" + _digest(data)
+        ):
+            return False
+        if data["outcome"] not in ("blocked", "needs_approval"):
+            status = "failed" if data["outcome"] == "declined" else data["outcome"]
+            return not flow.get("parentWorkflowId") and flow["status"].lower() == status
+        return flow["status"] == "RUNNING" and any(
+            item["task_id"] == data["task_id"]
+            and item["status"] == "IN_PROGRESS"
+            and item.get("outcome") == data["outcome"]
+            and item.get("evidence") == data["evidence"]
+            for item in _view(database, c, flow)["steps"]
+        )
     return flow["status"] == "RUNNING" and any(
         t["taskId"] == event["id"]
         and t["status"] == "IN_PROGRESS"
@@ -483,22 +637,37 @@ def active(database, config, source, event, recipient):
     )
 
 
+def _prior_evidence(c, flow):
+    """Carry the last completed result across the boundary into a child's first task."""
+    while parent := flow.get("_parent"):
+        previous = None
+        for task, _, _ in _steps(c, parent):
+            if task["taskId"] == flow["parentWorkflowTaskId"]:
+                break
+            if task["status"] == "COMPLETED":
+                previous = task.get("outputData")
+        if previous:
+            return previous
+        flow = parent
+
+
 def _dispatch(database, config, flow):
     from .dispatch import admit, dispatch
 
     if flow["status"] != "RUNNING":
+        _finish(database, config, flow)
         return
     c = config["conductor"]
     sid = c["source_id"]
-    previous = None
+    previous = _prior_evidence(c, flow)
     for task, step, owner in _steps(c, flow):
         if task["status"] == "COMPLETED":
-            previous = task["outputData"]
+            previous = task.get("outputData")
         if task["status"] != "IN_PROGRESS":
             continue
         if step["role"] == "subworkflow":
             if task.get("subWorkflowId"):
-                _dispatch(database, config, _read(database, c, task["subWorkflowId"]))
+                _dispatch(database, config, _child(database, c, flow, task))
             continue
         tid = task["taskId"]
         validate("Id", tid)
@@ -511,8 +680,9 @@ def _dispatch(database, config, flow):
             ).fetchone():
                 continue
         data = dict(
-            **flow["input"],
+            **{k: v for k, v in flow["input"].items() if k != "bindings"},
             workflow_id=flow["workflowId"],
+            root_workflow_id=flow["_root_id"],
             task_id=tid,
             step=step["name"],
             name=flow["workflowName"],
@@ -521,16 +691,7 @@ def _dispatch(database, config, flow):
             owner_id=owner,
             previous=previous,
         )
-        event = dict(
-            specversion="1.0",
-            id=tid,
-            type="generic.event",
-            source=config["sources"][sid]["origin"],
-            subject="wakoba.workflow",
-            time=now(),
-            datacontenttype="application/json",
-            data=data,
-        )
+        event = _event(config, tid, data)
         eid, _ = admit(database, sid, event, config)
         dispatch(database, config, eid)
 
@@ -546,7 +707,9 @@ def tick(database, config, recover):
         for wid, cid in rows:
             try:
                 flow = (
-                    _read(database, c, wid) if wid else _recover_start(database, c, cid)
+                    _read(database, c, wid, root_cid=cid)
+                    if wid
+                    else _recover_start(database, c, cid)
                 )
                 _dispatch(database, config, flow)
             except Error as exc:
