@@ -184,3 +184,9 @@ def test_execution_requires_matching_run(engine, status, state):
 def test_no_false_starts(engine, patch):
     engine({**RUN, **patch})
     assert rerun.lookup(CONFIG, "alice", "run") == {"state": "unknown"}
+
+
+def test_workflow_recovery_distinguishes_cancellation(engine):
+    engine({**RUN, "status": "cancelled", "finishedAt": "2026-12-01T01:01:00Z"})
+    result = rerun.lookup(CONFIG, "alice", "run", distinguish_cancelled=True)
+    assert result["state"] == "cancelled"

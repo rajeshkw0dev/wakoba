@@ -4,12 +4,13 @@ import hashlib
 import json
 import logging
 import re
+from datetime import datetime
 from threading import Lock
 from urllib.parse import urlsplit
 
 import httpx
 
-from . import workflow_templates
+from . import recovery, rerun, workflow_templates
 from .common import Error, now, validate
 from .routing import _ineligible
 from .store import snapshot, transaction
@@ -197,11 +198,18 @@ def _bind(database, c, flow, *, lineage=(), root_cid=None):
         raise Error(403, "unbound_child")
     flow["_root_id"] = wid
     flow["_root_requester"] = inputs["requester_id"]
+    fingerprint = _identity(c, template, inputs)
+    with transaction(database) as db:
+        if db.execute(
+            "SELECT 1 FROM workflow_starts WHERE workflow=? AND correlation=? AND fingerprint=?",
+            (wid, cid, fingerprint),
+        ).fetchone():
+            return flow
     with transaction(database, True) as db:
         linked = db.execute(
             """UPDATE workflow_starts SET workflow=? WHERE correlation=?
             AND fingerprint=? AND (workflow IS NULL OR workflow=?)""",
-            (wid, cid, _identity(c, template, inputs), wid),
+            (wid, cid, fingerprint, wid),
         )
         if not linked.rowcount:
             raise Error(404, "workflow_not_found")
@@ -407,6 +415,7 @@ def _followup(
         evidence=evidence,
     )
     if not recheck:
+        note["pending"] = True
         note["outcome"] = "blocked"
     if watch:
         note["watch"] = watch
@@ -414,7 +423,7 @@ def _followup(
     if prior.get("action") == action:
         return
     data = dict(
-        **note,
+        **{k: v for k, v in note.items() if k != "pending"},
         workflow_id=flow["workflowId"],
         root_workflow_id=flow["_root_id"],
         task_id=tid,
@@ -503,6 +512,7 @@ def _view(database, c, flow):
                 if sub["status"] == "IN_PROGRESS" and sub.get("outcome") in (
                     "blocked",
                     "needs_approval",
+                    "stalled",
                 ):
                     item.update(
                         outcome=sub["outcome"], evidence=sub.get("evidence", "")
@@ -659,12 +669,15 @@ def _report(database, config, actor, flow, body):
         _, state = snapshot(db)
         delivery = db.execute(
             """SELECT d.*, j.reserved FROM deliveries d JOIN jobs j ON j.id=d.id
-            WHERE d.source=? AND d.action=?""",
+            WHERE d.source=? AND d.action IN (?,?)
+            ORDER BY (d.action IS ? AND j.reserved IS NOT NULL) DESC, d.rowid ASC""",
             (
                 c["source_id"],
                 note["action"]
                 if actor != owner or note.get("role") == "recheck"
                 else tid,
+                note.get("reminder"),
+                note.get("reminder"),
             ),
         ).fetchone()
         if not delivery or state["agents"][delivery["agent"]]["external_id"] != actor:
@@ -675,8 +688,6 @@ def _report(database, config, actor, flow, body):
         raise Error(409, "execution_failed")
     if not delivery["execution"]:
         # A short run can report before the first scheduled receipt lookup.
-        from . import rerun
-
         if (
             "rerun" not in config
             or not delivery["reserved"]
@@ -722,10 +733,25 @@ def _report(database, config, actor, flow, body):
             elif (
                 note.get("evidence") != report["evidence"]
                 or outcome == "needs_approval"
+                or (
+                    note.get("pending")
+                    and isinstance(body.get("run_id"), str)
+                    and db.execute(
+                        "SELECT 1 FROM deliveries d JOIN jobs j ON j.id=d.id WHERE d.source=? AND d.action IN (?,?) AND j.reserved=?",
+                        (
+                            c["source_id"],
+                            note["action"],
+                            note.get("reminder"),
+                            body["run_id"],
+                        ),
+                    ).fetchone()
+                )
             ):
                 # An unresolved correction stays actionable but must not wake itself in a loop.
                 state = "blocked" if outcome == "failed" and correctable else outcome
                 updated = dict(note | report, outcome=state)
+                updated.pop("pending", None)
+                updated.pop("reminder", None)
                 # Replace stale pending or definitively rejected notices.
                 # Never duplicate an accepted or ambiguous send.
                 if (
@@ -811,20 +837,23 @@ def active(database, config, source, event, recipient):
         return False
     data = event["data"]
     flow = _read(database, c, data["workflow_id"])
-    if data.get("action"):
+    if data.get("action") or data.get("reminder"):
         with transaction(database) as db:
             note = _note(db, data["task_id"])
+        key = "reminder" if data.get("reminder") else "action"
         return (
             flow["status"] == "RUNNING"
-            and note.get("action") == data["action"] == event["id"]
-            and note.get("owner_id") == data["owner_id"] == recipient
+            and note.get(key) == event["id"]
+            and note.get("action") == data.get("action")
+            and data["owner_id"] == recipient
             and note.get("outcome") != "needs_approval"
             and data["root_workflow_id"] == flow["_root_id"]
             and any(
                 t["taskId"] == data["task_id"]
                 and t["status"] == "IN_PROGRESS"
                 and s["name"] == data["step"]
-                for t, s, _ in _steps(c, flow)
+                and note.get("owner_id", owner) == recipient
+                for t, s, owner in _steps(c, flow)
             )
         )
     if data.get("role") == "handback":
@@ -835,7 +864,7 @@ def active(database, config, source, event, recipient):
             or event["id"] != "return-" + _digest(data)
         ):
             return False
-        if data["outcome"] not in ("blocked", "needs_approval"):
+        if data["outcome"] not in ("blocked", "needs_approval", "stalled"):
             status = "failed" if data["outcome"] == "declined" else data["outcome"]
             return not flow.get("parentWorkflowId") and flow["status"].lower() == status
         return flow["status"] == "RUNNING" and any(
@@ -869,7 +898,72 @@ def _prior_evidence(c, flow):
         flow = parent
 
 
-def _dispatch(database, config, flow):
+def step_activity(database, config, task, step, owner, *, recover_flow=None):
+    """Observe one active leaf. Only the periodic sweep may admit a reminder."""
+    tid = task["taskId"]
+    sid = config["conductor"]["source_id"]
+    with transaction(database) as db:
+        note = _note(db, tid)
+        owner = note.get("owner_id", owner)
+        if step["role"] == "approval" or note.get("outcome") == "needs_approval":
+            return "needs_you", owner
+        if note.get("outcome") in ("blocked", "stalled") and not note.get("pending"):
+            return note["outcome"], owner
+        if step["role"] == "wait" and note.get("role") != "repair":
+            return "waiting", owner
+        action = note.get("reminder") or note.get("action", tid)
+        row = db.execute(
+            """SELECT j.reserved,e.event FROM deliveries d JOIN jobs j ON j.id=d.id
+            JOIN events e ON e.id=d.event_id WHERE d.source=? AND d.action=? AND j.reserved IS NOT NULL""",
+            (sid, action),
+        ).fetchone()
+    if not row or "rerun" not in config:
+        return "waiting", owner
+    run = rerun.lookup(config, owner, row["reserved"], distinguish_cancelled=True)
+    if run["state"] == "started":
+        return "working", owner
+    if run["state"] == "cancelled":
+        return "blocked", owner
+    if (
+        run["state"] not in ("completed", "failed")
+        or not run.get("finished_at")
+        or recovery.clock() - datetime.fromisoformat(run["finished_at"]).timestamp()
+        < 60
+    ):
+        return "waiting", owner
+    if recover_flow is not None:
+        from .dispatch import admit_handback
+
+        # A late report may arrive during the run lookup. Recheck the exact
+        # assignment here and again before sending, including across restarts.
+        with _CHANGE, transaction(database, True) as db:
+            if _note(db, tid) != note:
+                return "waiting", owner
+            if "reminder" in note:
+                evidence = "The owner finished twice without a report. Alert the supervisor once and leave the task open."
+                note.update(outcome="stalled", evidence=evidence, pending=False)
+                _handback(db, config, recover_flow, task, step, "stalled", evidence)
+            else:
+                reminder = "remind-" + _digest(
+                    [recover_flow["workflowId"], tid, action]
+                )
+                data = json.loads(row["event"])["data"]
+                data.update(
+                    reminder=True,
+                    instruction=(
+                        "Your last run ended without a report. Check existing evidence first. "
+                        "Never repeat side effects or bypass an approval. Use workflow_report "
+                        "for this exact task, including if blocked. "
+                        + data.get("instruction", "")
+                    ),
+                )
+                note["reminder"] = reminder
+                admit_handback(db, sid, _event(config, reminder, data))
+            _save_note(db, tid, note)
+    return "stalled", owner
+
+
+def _dispatch(database, config, flow, *, recover=False):
     from .dispatch import admit, dispatch
 
     if flow["status"] != "RUNNING":
@@ -881,22 +975,27 @@ def _dispatch(database, config, flow):
     for task, step, owner in _steps(c, flow):
         if task["status"] == "COMPLETED":
             previous = task.get("outputData")
-        if task["status"] != "IN_PROGRESS" or step["role"] == "wait":
+        if task["status"] != "IN_PROGRESS":
             continue
         if step["role"] == "subworkflow":
             if task.get("subWorkflowId"):
-                _dispatch(database, config, _child(database, c, flow, task))
+                _dispatch(
+                    database, config, _child(database, c, flow, task), recover=recover
+                )
             continue
         tid = task["taskId"]
         validate("Id", tid)
         # Do not rebuild a previously accepted event with new payload fields.
         # A pending evaluation or delivery already belongs to the durable sweep.
         with transaction(database) as db:
-            if db.execute(
+            admitted = db.execute(
                 "SELECT 1 FROM events WHERE source=? AND origin=? AND incoming=?",
                 (sid, config["sources"][sid]["origin"], tid),
-            ).fetchone():
-                continue
+            ).fetchone()
+        if admitted or step["role"] == "wait":
+            if recover:
+                step_activity(database, config, task, step, owner, recover_flow=flow)
+            continue
         data = dict(
             **{k: v for k, v in flow["input"].items() if k != "bindings"},
             workflow_id=flow["workflowId"],
@@ -909,6 +1008,12 @@ def _dispatch(database, config, flow):
             owner_id=owner,
             previous=previous,
         )
+        if step["name"] == "approval" and step["role"] != "approval":
+            data["instruction"] = (
+                "This is a worker review. Report the verified result even though the "
+                "step is named approval. Never make a human decision. "
+                + data["instruction"]
+            )
         if event_name := _next_wait(flow, step):
             data["wait_event"] = event_name
         event = _event(config, tid, data)
@@ -931,7 +1036,7 @@ def tick(database, config, recover):
                     if wid
                     else _recover_start(database, c, cid)
                 )
-                _dispatch(database, config, flow)
+                _dispatch(database, config, flow, recover=True)
             except Error as exc:
                 # An unconfirmed start or a revoked grant cannot stall other workflows.
                 logging.getLogger(__name__).warning(

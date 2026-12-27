@@ -141,6 +141,15 @@ through `repair_roles[workflow][step]`. In that case, completion sends a
 blocker or approval request leaves the task open and notifies the original
 requester once. Check current status before acting on a delivery.
 
+If a Rerun task ends without a report, the periodic sweep allows 60 seconds for
+a late report. It then sends the same owner one reminder for the same task
+(`event.data.reminder: true`). Check existing effects before reporting. A second
+silent exit leaves the task open and sends the original requester one `stalled`
+handback for escalation. This also applies to repairs and independent rechecks.
+Active or unverified runs, cancellations, explicit blockers, human decisions and
+external waits never trigger a replay. The step role determines whether a human
+decision is required, even when a worker step is named `approval`.
+
 A `handback` is a read-only notice with the task, evidence and root ID.
 Final results return once to the requester, except for cancellation or a
 final task the requester already completed.
