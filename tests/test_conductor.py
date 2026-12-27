@@ -521,3 +521,43 @@ def test_only_bound_child_can_dispatch(adapter, monkeypatch):
         ).status_code
         == 403
     )
+
+
+@pytest.mark.parametrize("mismatch", ["none", "role", "extra_task", "changed_target"])
+def test_recover_existing_definition_without_overwrite(adapter, monkeypatch, mismatch):
+    app, _, _, _, _ = adapter
+    saved = {}
+
+    def api(c, method, path, **kwargs):
+        if method == "POST":
+            if not saved:
+                saved.update(deepcopy(kwargs["json"]))
+                # Simulate a process crash after the create, before journaling.
+                raise RuntimeError("crashed")
+            request = httpx.Request(
+                "POST", "http://127.0.0.1:9090/api/metadata/workflow"
+            )
+            httpx.Response(409, request=request).raise_for_status()
+        assert path == "metadata/workflow/notice" and kwargs["params"] == {"version": 1}
+        return saved
+
+    monkeypatch.setattr(conductor, "_api", api)
+    steps = [dict(name="check", role="approval")]
+    with pytest.raises(RuntimeError, match="crashed"):
+        save(app, "notice", steps)
+    saved.update(createTime=123, updateTime=0, restartable=True)
+    saved["tasks"][0]["optional"] = False
+    if mismatch == "role":
+        steps[0]["role"] = "requester"
+    elif mismatch == "extra_task":
+        saved["tasks"].append(saved["tasks"][0])
+    elif mismatch == "changed_target":
+        saved["tasks"][0]["name"] = "different"
+    result = save(app, "notice", steps)
+    if mismatch == "none":
+        assert result.raise_for_status().json()["templates"][-1]["name"] == "notice"
+    else:
+        assert (
+            result.status_code == 409 and result.json()["code"] == "definition_conflict"
+        )
+        assert len(app.post(BASE + "list", json=START).json()["templates"]) == 1
