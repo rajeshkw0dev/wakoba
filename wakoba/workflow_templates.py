@@ -42,6 +42,11 @@ def child_inputs(step, inputs):
 
 def controls(versions, template, inputs=None, requesters=()):
     """Follow the pinned tree, skipping branches excluded by the chosen route."""
+    if inputs is not None and all(
+        "when" in step and step["when"] != inputs.get("route")
+        for step in template["steps"]
+    ):
+        raise Error(422, "invalid_route")
     routes, bindings = set(), set()
     for step in template["steps"]:
         if step["role"] != "subworkflow":

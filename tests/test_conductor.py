@@ -915,3 +915,13 @@ def test_route_does_not_require_unused_binding_or_allow_shared_ids(adapter):
         BASE + "start", json=dict(START, name="choice", route="short")
     ).raise_for_status()
     assert flow["input"]["route"] == "short"
+
+
+def test_route_cannot_silently_skip_all_steps_in_a_selected_child(adapter):
+    app, _, _, flow, sent = adapter
+    step = dict(name="part", role="subworkflow", workflow="document", when="new")
+    save(app, "chapter", [step]).raise_for_status()
+    save(app, "book", [dict(step, workflow="chapter", when="edit")]).raise_for_status()
+    response = app.post(BASE + "start", json=dict(START, name="book", route="edit"))
+    assert response.status_code == 422
+    assert not flow and not sent
