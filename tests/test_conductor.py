@@ -1,0 +1,334 @@
+"""Exercise the adapter through authenticated REST with disposable runtime state."""
+
+from copy import deepcopy
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from wakoba import conductor, dispatch, recovery, rerun
+from wakoba.app import create_app
+from wakoba.common import now
+
+BASE = "/api/v1/workflows/"
+START = dict(
+    actor_id="requester",
+    name="document",
+    brief="Create notice",
+    acceptance="Copies are filed",
+)
+HEADERS = {"Authorization": "Bearer bridge", "Idempotency-Key": "once"}
+
+
+@pytest.fixture
+def adapter(tmp_path, monkeypatch):
+    database = tmp_path / "adapter.db"
+    names = ["requester", "maker", "other"]
+    config = dict(
+        actors=[dict(id="operator", role="admin", sources=["adapter"], token="admin")],
+        destination_id="dst",
+        receiver="http://127.0.0.1:8999",
+        receiver_token="receiver",
+        sources={
+            "adapter": dict(
+                provider="generic", group="team", origin="urn:adapter", secret="ingress"
+            )
+        },
+        identities={},
+        rerun={"slug": "wake", "tokens": {n: "trigger" + n for n in names}},
+        conductor=dict(
+            url="http://127.0.0.1:9090",
+            source_id="adapter",
+            name="document",
+            task="work_item",
+            steps={"draft": "assignee", "check": "requester", "file": "requester"},
+            assignee_id="maker",
+            requesters=["requester", "other"],
+            admins=["observer"],
+            token="bridge",
+        ),
+    )
+    app = TestClient(create_app(config, database), headers=HEADERS)
+
+    def admin(path, body):
+        return (
+            app.post(
+                "/api/v1/" + path,
+                json=body,
+                headers={
+                    "Authorization": "Bearer admin",
+                    "Idempotency-Key": uuid4().hex,
+                    "If-Match": '"1"',
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+
+    for name in names:
+        aid = admin(
+            "agents",
+            dict(name=name, external_id=name, groups=["team"], destination_id="dst"),
+        )["resource_id"]
+        admin(
+            "subscriptions",
+            dict(
+                name=name,
+                source_id="adapter",
+                enabled=True,
+                events=["generic.event"],
+                recipient=dict(resolve="agent", agent_id=aid),
+                delivery=dict(fallback="none", acknowledgement="execution_started"),
+            ),
+        )
+    monkeypatch.setattr(
+        rerun,
+        "agents",
+        lambda _: {
+            n: dict(name=n, availability="available", enabled=True) for n in names
+        },
+    )
+    admin("agents/reconcile", {"destination_id": "dst"})
+    sent = []
+    flow = {}
+
+    def send(_, body):
+        sent.append(body)
+        return dict(state="accepted", runtime_run_id="run", receipt_id="run")
+
+    monkeypatch.setattr(rerun, "send", send)
+    monkeypatch.setattr(
+        rerun,
+        "lookup",
+        lambda *args: dict(state="started", started_at=now(), runtime_run_id="run"),
+    )
+
+    def api(c, method, path, **kwargs):
+        if method == "POST" and path == "workflow":
+            assert not flow
+            flow.update(
+                workflowId="wf1",
+                workflowName="document",
+                status="RUNNING",
+                correlationId=kwargs["json"]["correlationId"],
+                input=kwargs["json"]["input"],
+                tasks=[],
+            )
+            return "wf1"
+        if method == "GET" and path.startswith("workflow/document/correlated"):
+            return [deepcopy(flow)]
+        if method == "GET" and path == "workflow/wf1":
+            return deepcopy(flow)
+        if method == "GET" and path == "tasks/poll/work_item":
+            return dict(workflowInstanceId="wf1") if flow else None
+        if method == "POST" and path == "tasks":
+            task = flow["tasks"][-1]
+            assert kwargs["json"]["taskId"] == task["taskId"]
+            assert task["status"] == "IN_PROGRESS"
+            task.update(status="COMPLETED", outputData=kwargs["json"]["outputData"])
+            return task["taskId"]
+        if method == "DELETE" and path == "workflow/wf1":
+            flow.update(status="TERMINATED")
+            return ""
+        raise AssertionError((method, path))
+
+    monkeypatch.setattr(conductor, "_api", api)
+    return app, database, config, flow, sent
+
+
+def claim(flow, name):
+    tid = uuid4().hex
+    flow["tasks"].append(
+        dict(
+            taskId=tid,
+            taskType="work_item",
+            referenceTaskName=name,
+            status="IN_PROGRESS",
+            outputData={},
+        )
+    )
+    return tid
+
+
+def test_adapter(adapter):
+    app, db, c, flow, sent = adapter
+    assert (
+        app.post(BASE + "list", json=START).json()["templates"][0]["name"] == "document"
+    )
+    original = app.post(BASE + "start", json=START).raise_for_status().json()
+    assert app.post(BASE + "start", json=START).json() == original
+    assert (
+        app.post(BASE + "start", json=dict(START, brief="different")).status_code == 409
+    )
+    app = TestClient(create_app(c, db), headers=HEADERS)
+    for step, owner, outcome in [
+        ("draft__1", "maker", "completed"),
+        ("check__1", "requester", "failed"),
+        ("draft__2", "maker", "completed"),
+        ("check__2", "requester", "completed"),
+        ("file", "requester", "completed"),
+    ]:
+        tid = claim(flow, step)
+        conductor.tick(db, c, recover=True)
+        conductor.tick(db, c, recover=False)
+        assert len(sent) == len(flow["tasks"])
+        event = sent[-1]["event"]
+        assert event["id"] == tid and sent[-1]["external_id"] == owner
+        if step == "draft__2":
+            assert event["data"]["previous"] == dict(
+                outcome="failed", owner_id="requester", evidence="check__1"
+            )
+        report = dict(
+            actor_id=owner,
+            workflow_id="wf1",
+            task_id=tid,
+            evidence=step,
+            outcome=outcome,
+        )
+        assert (
+            app.post(
+                BASE + "report", json=dict(report, actor_id="observer")
+            ).status_code
+            == 403
+        )
+        for pending in ("blocked", "needs_approval"):
+            response = app.post(
+                BASE + "report", json=dict(report, outcome=pending)
+            ).raise_for_status()
+            assert response.json()["steps"][-1]["outcome"] == pending
+            assert flow["tasks"][-1]["status"] == "IN_PROGRESS"
+        done = app.post(BASE + "report", json=report).raise_for_status().json()
+        assert done["steps"][-1]["outcome"] == outcome
+        assert app.post(BASE + "report", json=report).json() == done
+        assert (
+            app.post(BASE + "report", json=dict(report, evidence="changed")).status_code
+            == 409
+        )
+
+
+def test_isolation_and_cancel(adapter):
+    app, db, c, flow, sent = adapter
+    assert (
+        app.post(
+            BASE + "start", json=START, headers={"Authorization": "Bearer admin"}
+        ).status_code
+        == 401
+    )
+    assert (
+        app.post(BASE + "start", json=dict(START, actor_id="maker")).status_code == 403
+    )
+    assert (
+        app.post(
+            "/hooks/generic/adapter",
+            headers={"Authorization": "Bearer ingress"},
+            json={},
+        ).status_code
+        == 404
+    )
+    app.post(BASE + "start", json=START).raise_for_status()
+    assert (
+        app.post(
+            BASE + "status", json=dict(actor_id="other", workflow_id="wf1")
+        ).status_code
+        == 403
+    )
+    assert (
+        app.post(
+            BASE + "cancel", json=dict(actor_id="maker", workflow_id="wf1")
+        ).status_code
+        == 403
+    )
+    claim(flow, "draft__1")
+    app.post(
+        BASE + "cancel", json=dict(actor_id="requester", workflow_id="wf1")
+    ).raise_for_status()
+    conductor.tick(db, c, recover=True)
+    assert not sent
+
+
+def test_lost_start_and_unconfirmed_delivery(adapter, monkeypatch):
+    app, db, c, flow, sent = adapter
+    orig = conductor._api
+
+    def lose(*args, **kwargs):
+        orig(*args, **kwargs)
+        raise httpx.ReadTimeout("lost")
+
+    monkeypatch.setattr(conductor, "_api", lose)
+    assert app.post(BASE + "start", json=START).status_code == 503
+    monkeypatch.setattr(conductor, "_api", orig)
+    app.post(BASE + "start", json=START).raise_for_status()
+    tid = claim(flow, "draft__1")
+    monkeypatch.setattr(rerun, "lookup", lambda *args: dict(state="unknown"))
+    conductor.tick(db, c, recover=True)
+    report = dict(
+        actor_id="maker",
+        workflow_id="wf1",
+        task_id=tid,
+        evidence="ok",
+        outcome="completed",
+    )
+    assert app.post(BASE + "report", json=report).status_code == 409
+    assert flow["tasks"][-1]["status"] == "IN_PROGRESS"
+    assert len(sent) == 1
+
+
+def test_cancel_before_delivery_retry(adapter, monkeypatch):
+    app, db, c, flow, _ = adapter
+    app.post(BASE + "start", json=START).raise_for_status()
+    claim(flow, "draft__1")
+    calls = []
+
+    def reject(_, body):
+        calls.append(body)
+        return {"state": "rejected"}
+
+    monkeypatch.setattr(rerun, "send", reject)
+    conductor.tick(db, c, recover=False)
+    assert len(calls) == 1
+    app.post(
+        BASE + "cancel", json=dict(actor_id="requester", workflow_id="wf1")
+    ).raise_for_status()
+    later = recovery.clock() + 60
+    monkeypatch.setattr(recovery, "clock", lambda: later)
+    dispatch.sweep(db, c)
+    assert len(calls) == 1
+
+
+def test_no_template_or_owner_injection(adapter):
+    app, db, c, flow, sent = adapter
+    assert (
+        app.post(BASE + "start", json=dict(START, name="unrelated")).status_code == 403
+    )
+    app.post(BASE + "start", json=dict(START, assignee_id="other")).raise_for_status()
+    assert flow["input"]["assignee_id"] == "maker"
+    claim(flow, "draft__1")
+    flow["input"]["brief"] = "another request"
+    with pytest.raises(conductor.Error, match="workflow_not_found"):
+        conductor.tick(db, c, recover=False)
+    assert not sent
+
+
+def test_missing_instance_does_not_stop_recovery(adapter, monkeypatch):
+    from wakoba.store import transaction
+
+    app, db, c, flow, sent = adapter
+    with transaction(db, True) as conn:
+        conn.execute("INSERT INTO workflow_starts VALUES ('old','old','missing',1)")
+    app.post(BASE + "start", json=START).raise_for_status()
+    claim(flow, "draft")
+    original = conductor._api
+
+    def api(c, method, path, **kwargs):
+        if path == "workflow/missing":
+            request = httpx.Request("GET", "http://127.0.0.1:9090/api/workflow/missing")
+            httpx.Response(404, request=request).raise_for_status()
+        if path.startswith("tasks/poll/"):
+            return None
+        return original(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", api)
+    conductor.tick(db, c, recover=True)
+    assert len(sent) == 1
+    assert sent[0]["external_id"] == "maker"

@@ -26,6 +26,7 @@ Wakoba checks the current head and owner before waking anyone. An obsolete resul
 | Who gets woken? | [Routing policies](docs/routing-policies.md) |
 | What counts as delivery? | [Lifecycle and recovery](docs/event-lifecycle.md) |
 | What can a lead or agent change? | [Permissions](docs/permissions.md) |
+| How can a workflow dispatch a task? | [Optional Conductor adapter](docs/conductor.md) |
 | How would I integrate it? | [OpenAPI](contracts/openapi.yaml) · [Schemas and examples](contracts/README.md) |
 | How would an assistant operate it? | [MCP guide](docs/mcp.md) · [Tool definitions](contracts/mcp/tools.json) |
 
