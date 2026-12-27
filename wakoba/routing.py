@@ -481,6 +481,18 @@ def decide(state, config, source_id, event, *, recipient_rules=None):
         and typ in rule["events"]
         and (not rule["repositories"] or data.get("repository") in rule["repositories"])
     ]
+    if source_id == config.get("conductor", {}).get("source_id"):
+        # Only the assigned owner may receive a workflow step, even if a
+        # subscription is edited or a group rule overlaps the dedicated source.
+        matched = [
+            r
+            for r in matched
+            if r["recipient"]["resolve"] == "agent"
+            and r["delivery"]["fallback"] == "none"
+            and r["delivery"]["acknowledgement"] == "execution_started"
+            and state["agents"].get(r["recipient"]["agent_id"], {}).get("external_id")
+            == data.get("owner_id")
+        ]
     if not matched:
         return result("unmatched", "no_subscription")
     pr = None

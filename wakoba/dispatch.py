@@ -260,6 +260,19 @@ def process(database, config, did):
         event = json.loads(job["event"])
         rules = {}
         decision = evaluate(state, config, job["source"], event, recipient_rules=rules)
+        if job["source"] == config.get("conductor", {}).get("source_id"):
+            from . import conductor
+
+            recipient = state["agents"][d["agent_id"]]["external_id"]
+            try:
+                if not conductor.active(
+                    database, config, job["source"], event, recipient
+                ):
+                    decision.update(decision="ignore", reason="step_inactive")
+            except Error:
+                decision.update(decision="blocked", reason="workflow_mismatch")
+            except (httpx.HTTPError, KeyError, ValueError, TypeError):
+                decision.update(decision="blocked", reason="provider_unavailable")
         with transaction(database, True) as db:
             if not owns(db, job):
                 return

@@ -14,6 +14,7 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from . import conductor
 from .common import Error, uid, validate
 from .dispatch import admit, admit_alerts, dispatch, sweep
 from .management import manage
@@ -37,6 +38,9 @@ def check_config(config):
     validate("Id", config["destination_id"])
     secrets = [config["receiver_token"]]
     check_transport(config)
+    if "conductor" in config:
+        conductor.check(config)
+        secrets.append(config["conductor"]["token"])
     if "rerun" in config:
         from . import rerun
 
@@ -116,6 +120,8 @@ def create_app(config, database):
     if type(config.get("migration", False)) is not bool:
         raise ValueError("migration must be boolean")
     initialize(database)
+    if "conductor" in config:
+        conductor.initialize(database)
     if config.get("migration"):
         from .migration import enable
 
@@ -151,11 +157,21 @@ def create_app(config, database):
         shutdown = asyncio.Event()
 
         async def worker():
+            recover = True
             while not shutdown.is_set():
                 try:
                     await run_in_threadpool(sweep, database, config)
                 except Exception:
                     logging.getLogger(__name__).exception("Delivery sweep failed")
+                if "conductor" in config:
+                    try:
+                        await run_in_threadpool(
+                            conductor.tick, database, config, recover
+                        )
+                        recover = False
+                    except Exception:
+                        recover = True
+                        logging.getLogger(__name__).exception("Conductor sweep failed")
                 try:
                     await asyncio.wait_for(shutdown.wait(), timeout=3)
                 except TimeoutError:
@@ -187,7 +203,7 @@ def create_app(config, database):
         provider: str, source_id: str, request: Request, tasks: BackgroundTasks
     ):
         source = config["sources"].get(source_id)
-        if not source:
+        if not source or source_id == config.get("conductor", {}).get("source_id"):
             raise Error(404, "not_found")
         event = ingest(provider, source, request.headers, await read_body(request))
         if provider == "grafana":
@@ -212,6 +228,33 @@ def create_app(config, database):
             dict(receipt_id=eid, duplicate=duplicate),
             status_code=200 if duplicate else 202,
         )
+
+    if "conductor" in config:
+
+        @app.post("/api/v1/workflows/{action}")
+        async def workflow(action: str, request: Request):
+            c = config["conductor"]
+            auth = request.headers.get("authorization", "").encode()
+            if not hmac.compare_digest(auth, ("Bearer " + c["token"]).encode()):
+                raise Error(401, "unauthorized")
+            try:
+                body = json.loads(await read_body(request))
+                if not isinstance(body, dict):
+                    raise ValueError
+                json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+            except (ValueError, RecursionError):
+                raise Error(400, "invalid_json") from None
+            try:
+                return await run_in_threadpool(
+                    conductor.invoke,
+                    database,
+                    config,
+                    action,
+                    request.headers.get("Idempotency-Key"),
+                    body,
+                )
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                raise Error(503, "conductor_unavailable") from None
 
     @app.api_route("/api/v1/{path:path}", methods=["GET", "POST", "DELETE", "PATCH"])
     async def management(path: str, request: Request):
@@ -267,5 +310,7 @@ def factory():
         options["tokens"] = {
             aid: os.environ[name] for aid, name in options.pop("token_envs").items()
         }
+    if "conductor" in cfg:
+        cfg["conductor"]["token"] = os.environ[cfg["conductor"].pop("token_env")]
     cfg["receiver_token"] = os.environ[cfg.pop("receiver_token_env")]
     return create_app(cfg, os.environ.get("WAKOBA_DB", "wakoba.db"))
