@@ -157,6 +157,28 @@ A `handback` is a read-only notice with the task, evidence and root ID.
 Final results return once to the requester, except for cancellation or a
 final task the requester already completed.
 
+## Resolving a blocker
+
+On a published worker step, send `blocked` with `dependencies`, an array of
+one to four objects with `owner_id` and `instruction`. Each owner must be a
+different enrolled peer. The bridge must also enforce the caller's reach.
+Include only the context all selected peers may read. Conductor runs the
+requests in parallel and joins their answers. Each peer reports once on its
+own task. An unavailable input is a valid answer and leaves the original
+work blocked. A resolver cannot start another resolution on its own task.
+
+For an actual human decision the trusted bridge sends `needs_approval` with
+`request_decision: true` and the question in `evidence`. This creates a
+native `HUMAN` task. Only the authenticated decision path may return
+`human_approved`. Declining stops the assignment. Existing notes and holds
+are never converted to new requests on upgrade.
+
+The source stays open. Its `child_workflow_id` links the pending execution.
+The existing recovery sweep returns the answers to the same owner once.
+The owner must still verify the evidence and meet the original completion
+requirements. No response grants additional permissions. Unknown starts are
+looked up by correlation and never automatically reissued.
+
 ## Waiting for an external result
 
 Place a native Conductor wait immediately after an assigned or requester step.

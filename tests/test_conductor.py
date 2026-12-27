@@ -1545,3 +1545,239 @@ def test_wait_can_remind_a_repair_owner_but_never_replay_the_wait(adapter, monke
     assert len(sent) == 2
     assert task["status"] == "IN_PROGRESS"
     assert conductor.current_watch(db, task) == {"revision": 2}
+
+
+@pytest.fixture
+def resolution(adapter, assigned_step, monkeypatch):
+    """Simulate Conductor's inline start and task updates, retaining the real ledger."""
+    _, _, config, _, _ = adapter
+    config["conductor"]["assignees"] = ["maker", "requester", "other"]
+    original = conductor._api
+    child = {}
+
+    def api(c, method, path, **kwargs):
+        body = kwargs.get("json", {})
+        if method == "POST" and path == "workflow":
+            assert not child, "a repeated report started another workflow"
+            definition = body["workflowDef"]
+            assert body["name"] == definition["name"] == "resolve_blocker"
+            assert body["input"] == dict(
+                source_workflow="wf1", source_task=assigned_step["task_id"]
+            )
+            child.update(
+                workflowId="resolution",
+                workflowName=definition["name"],
+                workflowVersion=definition["version"],
+                status="RUNNING",
+                correlationId=body["correlationId"],
+                input=body["input"],
+                tasks=[],
+            )
+            tasks = definition["tasks"]
+            if len(tasks) > 1:
+                fork, join = tasks
+                assert fork["type"] == "FORK_JOIN"
+                assert all(len(branch) == 1 for branch in fork["forkTasks"])
+                tasks = [branch[0] for branch in fork["forkTasks"]]
+                assert join["type"] == "JOIN"
+                assert join["joinOn"] == [t["taskReferenceName"] for t in tasks]
+            for task in tasks:
+                claim(child, task["taskReferenceName"])
+                if task["type"] == "HUMAN":
+                    child["tasks"][-1]["taskType"] = "HUMAN"
+                else:
+                    assert task["type"] == "SIMPLE" and task["name"] == c["task"]
+            return child["workflowId"]
+        if method == "GET" and path == "workflow/resolution":
+            return deepcopy(child)
+        if (
+            method == "POST"
+            and path == "tasks"
+            and body["workflowInstanceId"] == "resolution"
+        ):
+            task = next(t for t in child["tasks"] if t["taskId"] == body["taskId"])
+            assert task["status"] == "IN_PROGRESS"
+            task.update(status=body["status"], outputData=body["outputData"])
+            if task["status"] == "FAILED_WITH_TERMINAL_ERROR":
+                child["status"] = "FAILED"
+            elif all(t["status"] == "COMPLETED" for t in child["tasks"]):
+                child["status"] = "COMPLETED"
+            return task["taskId"]
+        return original(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", api)
+    return child
+
+
+def test_parallel_blockers_resume_the_same_owner_once(
+    adapter, assigned_step, resolution
+):
+    app, db, config, flow, sent = adapter
+    owners = ["requester", "other"]
+    report = dict(
+        assigned_step,
+        outcome="blocked",
+        dependencies=[
+            dict(owner_id=owner, instruction="Supply " + owner + " copy")
+            for owner in owners
+        ],
+    )
+    for _ in range(2):
+        step = (
+            app.post(BASE + "report", json=report).raise_for_status().json()["steps"][0]
+        )
+        assert step["child_workflow_id"] == "resolution"
+        conductor.tick(db, config, recover=True)
+    assert [s["external_id"] for s in sent] == ["maker", *owners]
+    done = dict(assigned_step, outcome="completed", evidence="All verified")
+    for owner, task in zip(owners, resolution["tasks"], strict=True):
+        assert app.post(BASE + "report", json=done).status_code == 409
+        answer = dict(
+            workflow_id="resolution",
+            task_id=task["taskId"],
+            actor_id=owner,
+            outcome="completed",
+            evidence=owner + " copy",
+        )
+        assert (
+            app.post(BASE + "report", json=dict(answer, actor_id="maker")).status_code
+            == 403
+        )
+        app.post(BASE + "report", json=answer).raise_for_status()
+        if owner == "requester":
+            conductor.tick(db, config, recover=True)
+            dispatch.sweep(db, config)
+            assert len(sent) == 3
+    app = TestClient(create_app(config, db), headers=HEADERS)
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert [s["external_id"] for s in sent] == ["maker", *owners, "maker"]
+    resume = sent[-1]["event"]["data"]
+    assert (
+        resume["task_id"] == assigned_step["task_id"] and resume["workflow_id"] == "wf1"
+    )
+    assert all(owner + " copy" in resume["evidence"] for owner in owners)
+    assert app.post(BASE + "report", json=answer).status_code == 403
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    app.post(BASE + "report", json=done).raise_for_status()
+    assert flow["tasks"][0]["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_resolution_requires_a_verified_human_decision(
+    adapter, assigned_step, resolution, approved
+):
+    app, db, config, flow, sent = adapter
+    report = dict(assigned_step, outcome="needs_approval", request_decision=True)
+    app.post(BASE + "report", json=report).raise_for_status()
+    conductor.tick(db, config, recover=True)
+    (task,) = resolution["tasks"]
+    assert (
+        task["taskType"] == "HUMAN" and sent[-1]["event"]["data"]["role"] == "approval"
+    )
+    answer = dict(
+        actor_id="maker",
+        workflow_id="resolution",
+        task_id=task["taskId"],
+        outcome="completed" if approved else "failed",
+        evidence="Admin decision",
+    )
+    assert app.post(BASE + "report", json=answer).status_code == 403
+    assert (
+        app.post(
+            BASE + "report", json=dict(answer, human_approved=not approved)
+        ).status_code
+        == 403
+    )
+    app.post(
+        BASE + "report", json=dict(answer, human_approved=approved)
+    ).raise_for_status()
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    source = flow["tasks"][0]
+    if approved:
+        assert source["status"] == "IN_PROGRESS"
+        assert (
+            len(sent) == 3 and sent[-1]["event"]["data"]["task_id"] == source["taskId"]
+        )
+        assert "Admin decision" in sent[-1]["event"]["data"]["evidence"]
+    else:
+        assert source["status"] == "FAILED_WITH_TERMINAL_ERROR"
+        assert source["outputData"]["outcome"] == "declined" and len(sent) == 2
+
+
+def test_blockers_require_distinct_eligible_peers(adapter, assigned_step, resolution):
+    app, _, config, _, _ = adapter
+    config["conductor"]["admins"].append("other")
+    for owners in ([], ["unknown"], ["maker"], ["requester", "requester"], ["other"]):
+        report = dict(
+            assigned_step,
+            outcome="blocked",
+            dependencies=[dict(owner_id=o, instruction="Send a copy") for o in owners],
+        )
+        assert app.post(BASE + "report", json=report).status_code == 422
+    assert not resolution
+
+
+def test_resolution_recovers_a_lost_start_response(
+    adapter, assigned_step, resolution, monkeypatch
+):
+    app, db, config, _, sent = adapter
+    api = conductor._api
+
+    def lost(c, method, path, **kwargs):
+        if path.startswith("workflow/resolve_blocker/correlated/"):
+            assert path.endswith(resolution["correlationId"])
+            return [deepcopy(resolution)]
+        result = api(c, method, path, **kwargs)
+        if method == "POST" and path == "workflow":
+            raise httpx.ReadTimeout("lost response")
+        return result
+
+    monkeypatch.setattr(conductor, "_api", lost)
+    report = dict(
+        assigned_step,
+        outcome="blocked",
+        dependencies=[dict(owner_id="other", instruction="Confirm availability")],
+    )
+    assert app.post(BASE + "report", json=report).status_code == 503
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        app.post(BASE + "report", json=report).raise_for_status()
+    assert [s["external_id"] for s in sent] == ["maker", "other"]
+    answer = dict(
+        actor_id="other",
+        workflow_id="resolution",
+        task_id=resolution["tasks"][0]["taskId"],
+        outcome="blocked",
+        evidence="Not available yet",
+    )
+    app.post(BASE + "report", json=answer).raise_for_status()
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert sent[-1]["external_id"] == "maker"
+    assert "(blocked)" in sent[-1]["event"]["data"]["evidence"]
+
+
+def test_cancel_stops_pending_decision(adapter, assigned_step, resolution, monkeypatch):
+    app, db, config, _, sent = adapter
+    api = conductor._api
+
+    def cancel(c, method, path, **kwargs):
+        if method == "DELETE" and path == "workflow/resolution":
+            resolution["status"] = "TERMINATED"
+            return ""
+        return api(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", cancel)
+    app.post(
+        BASE + "report",
+        json=dict(assigned_step, outcome="needs_approval", request_decision=True),
+    ).raise_for_status()
+    app.post(
+        BASE + "cancel", json=dict(actor_id="requester", workflow_id="wf1")
+    ).raise_for_status()
+    conductor.tick(db, config, recover=True)
+    assert resolution["status"] == "TERMINATED" and len(sent) == 1
