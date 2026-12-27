@@ -63,7 +63,8 @@ def _api(c, method, path, **kwargs):
     response = httpx.request(
         method,
         c["url"].rstrip("/") + "/api/" + path,
-        timeout=5,
+        # Allow a cold start and leave time for one read within a 15s request.
+        timeout=9 if method == "POST" and path == "workflow" else 5,
         trust_env=False,
         follow_redirects=False,
         **kwargs,
@@ -152,13 +153,22 @@ def _start(database, c, actor, key, body):
         if prior["workflow"]:
             return _read(database, c, prior["workflow"])
         return _recover_start(database, c, cid)
-    wid = _api(
-        c,
-        "POST",
-        "workflow",
-        json=dict(name=c["name"], version=1, correlationId=cid, input=inputs),
-    )
-    return _read(database, c, wid)
+    try:
+        wid = _api(
+            c,
+            "POST",
+            "workflow",
+            json=dict(name=c["name"], version=1, correlationId=cid, input=inputs),
+        )
+    except httpx.HTTPStatusError as exc:
+        if not exc.response.is_server_error:
+            raise
+    except httpx.TransportError:
+        pass
+    else:
+        if wid:
+            return _read(database, c, wid)
+    return _recover_start(database, c, cid)
 
 
 def _steps(c, flow):

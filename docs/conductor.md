@@ -77,8 +77,10 @@ requires separate handling by the runtime.
 
 The service picks up tasks on its existing delivery tick. On restart it checks
 known open instances for work claimed before a crash. Existing task IDs reuse
-the delivery ledger. An uncertain start is reconciled by correlation ID on
-retry. An ambiguous runtime acknowledgement is subject to the existing
+the delivery ledger. If a start response is lost, Wakoba checks the original
+correlation ID once. Only a single matching instance is accepted. Retrying with
+the same key checks the original start again without creating another instance.
+An ambiguous runtime acknowledgement is subject to the existing
 [recovery policy](recovery.md). Inspect the event trace for an unavailable
 recipient or missing subscription. Resolve uncertain deliveries before starting
 replacement work. Keep the definition, ownership map and source stable while
