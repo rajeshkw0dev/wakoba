@@ -139,7 +139,10 @@ owner for fresh evidence. Integrations can select a different repair owner
 through `repair_roles[workflow][step]`. In that case, completion sends a
 `recheck` to the original owner for an independent decision. A further
 blocker or approval request leaves the task open and notifies the original
-requester once. Check current status before acting on a delivery.
+requester once per change in outcome or evidence. Repeating an identical
+report does not send another notice or restart the repair. The recovery
+sweep catches up the latest change on open tasks whose earlier notice is
+out of date. Check current status before acting on a delivery.
 
 If a Rerun task ends without a report, the periodic sweep allows 60 seconds for
 a late report. It then sends the same owner one reminder for the same task

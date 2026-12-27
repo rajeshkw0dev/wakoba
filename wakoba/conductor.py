@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from contextlib import nullcontext
 from datetime import datetime
 from threading import Lock
 from urllib.parse import urlsplit
@@ -551,7 +552,7 @@ def _event(config, event_id, data):
     )
 
 
-def _handback(db, config, flow, task, step, outcome, evidence):
+def _handback(db, config, flow, task, step, outcome, evidence, *, previous=None):
     from .dispatch import admit_handback
 
     data = dict(
@@ -565,9 +566,41 @@ def _handback(db, config, flow, task, step, outcome, evidence):
         outcome=outcome,
         evidence=evidence,
     )
+    if previous:
+        # A → B → A is a new transition, even though the first notice also said A.
+        data["previous_notice"] = previous
     event = _event(config, "return-" + _digest(data), data)
     admit_handback(db, config["conductor"]["source_id"], event)
     return event["id"]
+
+
+def _sync_notice(db, config, flow, task, step, note):
+    """Only a change to the last reported outcome or evidence warrants a new send."""
+    if note["owner_id"] == flow["_root_requester"]:
+        return
+    previous = note.get("notice")
+    if previous:
+        sid = config["conductor"]["source_id"]
+        row = db.execute(
+            "SELECT event FROM events WHERE source=? AND origin=? AND incoming=?",
+            (sid, config["sources"][sid]["origin"], previous),
+        ).fetchone()
+        if not row:
+            # No local receipt to compare (for example, in shadow mode).
+            return
+        data = json.loads(row["event"])["data"]
+        if all(data[k] == note[k] for k in ("outcome", "evidence")):
+            return
+    note["notice"] = _handback(
+        db,
+        config,
+        flow,
+        task,
+        step,
+        note["outcome"],
+        note["evidence"],
+        previous=previous,
+    )
 
 
 def _finish(database, config, flow):
@@ -720,6 +753,7 @@ def _report(database, config, actor, flow, body):
         and step["role"] != "approval"
     )
     if outcome in ("blocked", "needs_approval") or correctable and outcome == "failed":
+        state = "blocked" if outcome == "failed" else outcome
         with transaction(database, True) as db:
             if correctable and outcome != "needs_approval" and "action" not in note:
                 role = (
@@ -731,9 +765,8 @@ def _report(database, config, actor, flow, body):
                 _followup(db, config, flow, task, step, fixer, report["evidence"])
             elif (
                 note.get("evidence") != report["evidence"]
-                # A recheck may cite exactly the evidence it rejected.
-                or (note.get("role") == "recheck" and "outcome" not in note)
-                or outcome == "needs_approval"
+                # A recheck or new decision may cite exactly the same evidence.
+                or note.get("outcome") != state
                 or (
                     note.get("pending")
                     and isinstance(body.get("run_id"), str)
@@ -749,25 +782,10 @@ def _report(database, config, actor, flow, body):
                 )
             ):
                 # An unresolved correction stays actionable but must not wake itself in a loop.
-                state = "blocked" if outcome == "failed" and correctable else outcome
                 updated = dict(note | report, outcome=state)
                 updated.pop("pending", None)
                 updated.pop("reminder", None)
-                # Replace stale pending or definitively rejected notices.
-                # Never duplicate an accepted or ambiguous send.
-                if (
-                    actor != flow["_root_requester"]
-                    and not db.execute(
-                        """SELECT 1 FROM deliveries WHERE source=? AND action=?
-                           AND json_extract(data,'$.attempts') > 0
-                           AND NOT (json_extract(data,'$.state') = 'failed'
-                                    AND json_extract(data,'$.reason') IS 'confirmed_rejection')""",
-                        (c["source_id"], note.get("notice")),
-                    ).fetchone()
-                ):
-                    updated["notice"] = _handback(
-                        db, config, flow, task, step, state, report["evidence"]
-                    )
+                _sync_notice(db, config, flow, task, step, updated)
                 _save_note(db, tid, updated)
         return flow
     # The configured workflow interprets business outcomes in its own branches.
@@ -868,6 +886,10 @@ def active(database, config, source, event, recipient):
         if data["outcome"] not in ("blocked", "needs_approval", "stalled"):
             status = "failed" if data["outcome"] == "declined" else data["outcome"]
             return not flow.get("parentWorkflowId") and flow["status"].lower() == status
+        if data["outcome"] != "stalled":
+            with transaction(database) as db:
+                if _note(db, data["task_id"]).get("notice") != event["id"]:
+                    return False
         return flow["status"] == "RUNNING" and any(
             item["task_id"] == data["task_id"]
             and item["status"] == "IN_PROGRESS"
@@ -900,12 +922,26 @@ def _prior_evidence(c, flow):
 
 
 def step_activity(database, config, task, step, owner, *, recover_flow=None):
-    """Observe one active leaf. Only the periodic sweep may admit a reminder."""
+    """Observe one active leaf. Only the periodic sweep may recover deliveries."""
     tid = task["taskId"]
     sid = config["conductor"]["source_id"]
-    with transaction(database) as db:
+    with (
+        _CHANGE if recover_flow is not None else nullcontext(),
+        transaction(database, write=recover_flow is not None) as db,
+    ):
         note = _note(db, tid)
         owner = note.get("owner_id", owner)
+        # Older workers saved updated blockers with the first accepted notice.
+        if (
+            recover_flow is not None
+            and note.get("notice")
+            and note.get("outcome") in ("blocked", "needs_approval")
+            and not note.get("pending")
+        ):
+            previous = note["notice"]
+            _sync_notice(db, config, recover_flow, task, step, note)
+            if note["notice"] != previous:
+                _save_note(db, tid, note)
         if step["role"] == "approval" or note.get("outcome") == "needs_approval":
             return "needs_you", owner
         if note.get("outcome") in ("blocked", "stalled") and not note.get("pending"):

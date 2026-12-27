@@ -578,17 +578,75 @@ def test_approval_does_not_reset_repair_limit(
     assert flow["tasks"][0]["status"] == "IN_PROGRESS"
     assert result["steps"][0]["outcome"] == "blocked"
     assert result["steps"][0]["evidence"] == "Attachment still missing"
-    assert [s["event"]["data"]["role"] for s in sent] == [
-        "assignee",
-        "repair",
-        "handback",
-    ]
+    expected = ["assignee", "repair"]
+    if delivery == "accepted":
+        expected.append("handback")
+        assert sent[2]["event"]["data"]["outcome"] == "needs_approval"
+    assert [s["event"]["data"]["role"] for s in sent] == expected + ["handback"]
     notice = sent[-1]["event"]["data"]
-    assert notice["outcome"] == (
-        "needs_approval" if delivery == "accepted" else "blocked"
-    )
-    if delivery != "accepted":
-        assert notice["evidence"] == "Attachment still missing"
+    assert notice["outcome"] == "blocked"
+    assert notice["evidence"] == "Attachment still missing"
+
+
+def test_changed_blockers_return_once_per_transition(adapter, assigned_step):
+    app, db, config, flow, sent = adapter
+    for outcome, evidence in [
+        ("blocked", "Initial problem"),
+        ("blocked", "Missing file"),
+        ("blocked", "Missing file"),
+        ("blocked", "Access required"),
+        ("needs_approval", "Access required"),
+        ("needs_approval", "Access required"),
+        ("blocked", "Access required"),
+        ("blocked", "Missing file"),
+    ]:
+        report = dict(assigned_step, outcome=outcome, evidence=evidence)
+        app.post(BASE + "report", json=report).raise_for_status()
+        dispatch.sweep(db, config)
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    assert [x["external_id"] for x in sent] == ["maker", "maker"] + ["requester"] * 5
+    assert [
+        (d["outcome"], d["evidence"]) for d in (x["event"]["data"] for x in sent[2:])
+    ] == [
+        ("blocked", "Missing file"),
+        ("blocked", "Access required"),
+        ("needs_approval", "Access required"),
+        ("blocked", "Access required"),
+        ("blocked", "Missing file"),
+    ]
+    assert not conductor.active(db, config, "adapter", sent[2]["event"], "requester")
+    assert conductor.active(db, config, "adapter", sent[-1]["event"], "requester")
+
+
+def test_sweep_recovers_latest_suppressed_blocker_once(adapter, assigned_step):
+    from wakoba.store import transaction
+
+    app, db, config, flow, sent = adapter
+    for evidence in ["Initial problem", "Old blocker"]:
+        report = dict(assigned_step, outcome="blocked", evidence=evidence)
+        app.post(BASE + "report", json=report).raise_for_status()
+        dispatch.sweep(db, config)
+
+    # A previous version updated the note but kept the first accepted notice.
+    tid = assigned_step["task_id"]
+    with transaction(db, True) as conn:
+        note = conductor._note(conn, tid)
+        note["evidence"] = "Latest blocker"
+        conductor._save_note(conn, tid, note)
+    conductor.step_activity(db, config, flow["tasks"][0], {"role": "assignee"}, "maker")
+    dispatch.sweep(db, config)
+    assert len(sent) == 3
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert [x["external_id"] for x in sent] == [
+        "maker",
+        "maker",
+        "requester",
+        "requester",
+    ]
+    assert sent[-1]["event"]["data"]["evidence"] == "Latest blocker"
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
 
 
 @pytest.mark.parametrize("change", ["cancel", "completed", "needs_approval"])
