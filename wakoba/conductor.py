@@ -726,13 +726,15 @@ def _report(database, config, actor, flow, body):
                 # An unresolved correction stays actionable but must not wake itself in a loop.
                 state = "blocked" if outcome == "failed" and correctable else outcome
                 updated = dict(note | report, outcome=state)
-                # A newer report invalidates a pending notice. Replace it until
-                # delivery has been attempted, then stop to avoid duplicate wakes.
+                # Replace stale pending or definitively rejected notices.
+                # Never duplicate an accepted or ambiguous send.
                 if (
                     actor != flow["_root_requester"]
                     and not db.execute(
                         """SELECT 1 FROM deliveries WHERE source=? AND action=?
-                       AND json_extract(data,'$.attempts') > 0""",
+                           AND json_extract(data,'$.attempts') > 0
+                           AND NOT (json_extract(data,'$.state') = 'failed'
+                                    AND json_extract(data,'$.reason') IS 'confirmed_rejection')""",
                         (c["source_id"], note.get("notice")),
                     ).fetchone()
                 ):

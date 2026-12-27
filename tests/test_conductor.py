@@ -552,9 +552,9 @@ def test_repair_by_another_owner_requires_original_owner_to_recheck(
     assert len(sent) == 3
 
 
-@pytest.mark.parametrize("dispatch_immediately", [True, False])
+@pytest.mark.parametrize("delivery", ["accepted", "pending", "rejected"])
 def test_approval_does_not_reset_repair_limit(
-    adapter, assigned_step, dispatch_immediately
+    adapter, assigned_step, delivery, monkeypatch
 ):
     app, db, config, flow, sent = adapter
     for outcome, evidence in (
@@ -564,7 +564,11 @@ def test_approval_does_not_reset_repair_limit(
     ):
         report = dict(assigned_step, outcome=outcome, evidence=evidence)
         result = app.post(BASE + "report", json=report).raise_for_status().json()
-        if dispatch_immediately or evidence == "Missing attachment":
+        if delivery == "rejected" and outcome == "needs_approval":
+            with monkeypatch.context() as patch:
+                patch.setattr(rerun, "send", lambda *_: {"state": "rejected"})
+                dispatch.sweep(db, config)
+        elif delivery == "accepted" or evidence == "Missing attachment":
             dispatch.sweep(db, config)
     dispatch.sweep(db, config)
 
@@ -578,9 +582,9 @@ def test_approval_does_not_reset_repair_limit(
     ]
     notice = sent[-1]["event"]["data"]
     assert notice["outcome"] == (
-        "needs_approval" if dispatch_immediately else "blocked"
+        "needs_approval" if delivery == "accepted" else "blocked"
     )
-    if not dispatch_immediately:
+    if delivery != "accepted":
         assert notice["evidence"] == "Attachment still missing"
 
 
