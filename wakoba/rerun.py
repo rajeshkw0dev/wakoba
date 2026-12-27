@@ -178,7 +178,7 @@ def send(config, body):
         return {"state": "unknown"}
 
 
-def lookup(config, external_id, run_id):
+def lookup(config, external_id, run_id, *, distinguish_cancelled=False):
     """Never infer execution from a trigger receipt, or absence from a missing run."""
     try:
         if external_id not in config["rerun"]["tokens"]:
@@ -203,6 +203,8 @@ def lookup(config, external_id, run_id):
             evidence["finished_at"]
         ) < datetime.fromisoformat(evidence["started_at"]):
             return {"state": "unknown"}
+        if distinguish_cancelled and row["status"] == "cancelled":
+            evidence["state"] = "cancelled"
         return {"receipt_id": run_id, **evidence}
     except _INVALID:
         return {"state": "unknown"}

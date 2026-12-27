@@ -101,7 +101,9 @@ def adapter(tmp_path, monkeypatch):
     monkeypatch.setattr(
         rerun,
         "lookup",
-        lambda *args: dict(state="started", started_at=now(), runtime_run_id="run"),
+        lambda *args, **kwargs: dict(
+            state="started", started_at=now(), runtime_run_id="run"
+        ),
     )
 
     def api(c, method, path, **kwargs):
@@ -342,7 +344,7 @@ def test_lost_start_and_unconfirmed_delivery(adapter, monkeypatch):
     monkeypatch.setattr(conductor, "_api", orig)
     app.post(BASE + "start", json=START).raise_for_status()
     tid = claim(flow, "draft__1")
-    monkeypatch.setattr(rerun, "lookup", lambda *args: dict(state="unknown"))
+    monkeypatch.setattr(rerun, "lookup", lambda *args, **kwargs: dict(state="unknown"))
     conductor.tick(db, c, recover=True)
     report = dict(
         actor_id="maker",
@@ -498,9 +500,9 @@ def test_repair_returns_once_to_owner_and_resumes_same_task(
     )
 
 
-@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize("rejection", [None, "Still incorrect", "Attachment supplied"])
 def test_repair_by_another_owner_requires_original_owner_to_recheck(
-    adapter, assigned_step, passed
+    adapter, assigned_step, rejection, monkeypatch
 ):
     app, db, config, flow, sent = adapter
     config["conductor"]["repair_roles"] = {"notice": {"draft": "requester"}}
@@ -534,10 +536,11 @@ def test_repair_by_another_owner_requires_original_owner_to_recheck(
     assert app.post(
         BASE + "report", json=dict(fixed, evidence="Self-approved")
     ).status_code in (403, 409)
-    if not passed:
+    if rejection:
         app.post(
-            BASE + "report", json=dict(failed, evidence="Still incorrect")
+            BASE + "report", json=dict(failed, evidence=rejection)
         ).raise_for_status()
+        ended(monkeypatch)
         for _ in range(2):
             conductor.tick(db, config, recover=True)
             dispatch.sweep(db, config)
@@ -1236,3 +1239,251 @@ def test_route_cannot_silently_skip_all_steps_in_a_selected_child(adapter):
     response = app.post(BASE + "start", json=dict(START, name="book", route="edit"))
     assert response.status_code == 422
     assert not flow and not sent
+
+
+def ended(monkeypatch, state="completed", age=65):
+    finished = recovery.timestamp(recovery.clock() - age)
+    monkeypatch.setattr(
+        rerun,
+        "lookup",
+        lambda _, who, rid, **kwargs: dict(
+            state=state,
+            started_at=finished,
+            finished_at=finished,
+            runtime_run_id=rid,
+            receipt_id=rid,
+        ),
+    )
+
+
+@pytest.mark.parametrize("state", ["completed", "failed"])
+def test_silent_task_reminds_once_then_returns_to_requester(
+    adapter, monkeypatch, state
+):
+    app, db, config, flow, sent = adapter
+    save(app, "review", [dict(name="approval", role="assignee")]).raise_for_status()
+    app.post(BASE + "start", json=dict(START, name="review")).raise_for_status()
+    tid = claim(flow, "approval")
+    conductor.tick(db, config, recover=True)
+    assert "worker review" in sent[0]["event"]["data"]["instruction"]
+    ended(monkeypatch, state)
+    assert conductor.step_activity(
+        db, config, flow["tasks"][0], {"role": "assignee"}, "maker"
+    ) == ("stalled", "maker")
+    dispatch.sweep(db, config)
+    assert len(sent) == 1  # Reading status never dispatches work.
+    for _ in range(4):
+        app = TestClient(create_app(config, db), headers=HEADERS)
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert [s["external_id"] for s in sent] == ["maker", "maker", "requester"]
+    reminder = sent[1]["event"]
+    assert reminder["id"] != tid and reminder["data"]["task_id"] == tid
+    assert reminder["data"]["role"] == "assignee" and reminder["data"]["reminder"]
+    assert "workflow_report" in reminder["data"]["instruction"]
+    handback = sent[2]["event"]
+    assert handback["data"]["role"] == "handback"
+    assert handback["data"]["outcome"] == "stalled"
+    assert conductor.active(db, config, "adapter", handback, "requester")
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    result = (
+        app.post(BASE + "status", json=dict(actor_id="requester", workflow_id="wf1"))
+        .raise_for_status()
+        .json()
+    )
+    assert result["steps"][0]["outcome"] == "stalled"
+    assert result["steps"][0]["evidence"] == handback["data"]["evidence"]
+
+
+@pytest.mark.parametrize(
+    "state,age,expected",
+    [
+        ("started", 300, "working"),
+        ("completed", 10, "waiting"),
+        ("unknown", 600, "waiting"),
+        ("cancelled", 600, "blocked"),
+    ],
+)
+def test_no_reminder_from_age_alone(
+    adapter, assigned_step, monkeypatch, state, age, expected
+):
+    _, db, config, flow, sent = adapter
+    ended(monkeypatch, state, age)
+    assert conductor.step_activity(
+        db, config, flow["tasks"][0], {"role": "assignee"}, "maker"
+    ) == (expected, "maker")
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("change", ["cancel", "completed", "needs_approval", "blocked"])
+def test_late_report_or_cancel_suppresses_queued_reminder(
+    adapter, assigned_step, monkeypatch, change
+):
+    app, db, config, _, sent = adapter
+    ended(monkeypatch)
+    conductor.tick(db, config, recover=True)
+    if change == "cancel":
+        app.post(
+            BASE + "cancel", json=dict(actor_id="requester", workflow_id="wf1")
+        ).raise_for_status()
+    else:
+        app.post(
+            BASE + "report", json=dict(assigned_step, outcome=change)
+        ).raise_for_status()
+    dispatch.sweep(db, config)
+    assert not any(s["event"]["data"].get("reminder") for s in sent)
+
+
+def test_repaired_task_retains_its_owner_and_recheck(
+    adapter, assigned_step, monkeypatch
+):
+    app, db, config, flow, sent = adapter
+    config["conductor"]["repair_roles"] = {"notice": {"draft": "requester"}}
+    app.post(
+        BASE + "report", json=dict(assigned_step, outcome="failed")
+    ).raise_for_status()
+    dispatch.sweep(db, config)
+    ended(monkeypatch)
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert [s["external_id"] for s in sent] == ["maker", "requester", "requester"]
+    assert sent[-1]["event"]["data"]["role"] == "repair"
+    fixed = dict(assigned_step, outcome="completed", evidence="Fixed")
+    assert app.post(BASE + "report", json=fixed).status_code == 403
+    app.post(BASE + "report", json=dict(fixed, actor_id="requester")).raise_for_status()
+    dispatch.sweep(db, config)
+    assert sent[-1]["event"]["data"]["role"] == "recheck"
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert sent[-1]["event"]["data"]["reminder"]
+    assert sent[-1]["external_id"] == "maker"
+    app.post(BASE + "report", json=fixed).raise_for_status()
+    assert flow["tasks"][0]["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_explicit_blocker_is_not_silent(adapter, assigned_step, monkeypatch, repeat):
+    app, db, config, flow, sent = adapter
+    report = dict(assigned_step, outcome="blocked")
+    app.post(BASE + "report", json=report).raise_for_status()
+    dispatch.sweep(db, config)
+    if not repeat:
+        report["evidence"] = "The dependency is missing"
+    app.post(BASE + "report", json=dict(report, run_id="run")).raise_for_status()
+    ended(monkeypatch)
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert conductor.step_activity(
+        db, config, flow["tasks"][0], {"role": "assignee"}, "maker"
+    ) == ("blocked", "maker")
+    assert [s["event"]["data"]["role"] for s in sent] == [
+        "assignee",
+        "repair",
+        "handback",
+    ]
+
+
+def test_human_decision_is_not_a_missing_report(adapter, monkeypatch):
+    app, db, config, flow, sent = adapter
+    save(app, "consent", [dict(name="review", role="approval")]).raise_for_status()
+    app.post(BASE + "start", json=dict(START, name="consent")).raise_for_status()
+    claim(flow, "review")
+    conductor.tick(db, config, recover=True)
+    ended(monkeypatch)
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert len(sent) == 1
+    assert conductor.step_activity(
+        db, config, flow["tasks"][0], {"role": "approval"}, "requester"
+    ) == ("needs_you", "requester")
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_reminder_can_report_after_original_run_errored(
+    adapter, assigned_step, monkeypatch, repair
+):
+    app, db, config, flow, sent = adapter
+    # The original lookup records a failed execution. Its reminder receives a
+    # different run ID and must pass its own receipt check.
+    ended(monkeypatch, "failed")
+    later = recovery.clock() + 45
+    monkeypatch.setattr(recovery, "clock", lambda: later)
+    dispatch.sweep(db, config)
+    conductor.tick(db, config, recover=True)
+
+    def send(_, body):
+        sent.append(body)
+        run = "reminded" if len(sent) == 2 else "repair"
+        return dict(state="accepted", runtime_run_id=run, receipt_id=run)
+
+    monkeypatch.setattr(rerun, "send", send)
+    dispatch.sweep(db, config)
+    assert len(sent) == 2
+    assert sent[-1]["event"]["data"]["reminder"]
+    report = dict(
+        assigned_step, outcome="completed", evidence="Verified existing result"
+    )
+    assert app.post(BASE + "report", json=report).status_code == 409
+    ended(monkeypatch)
+    if repair:
+        blocked = dict(
+            report, run_id="reminded", outcome="blocked", evidence="Missing input"
+        )
+        app.post(BASE + "report", json=blocked).raise_for_status()
+        dispatch.sweep(db, config)
+        assert sent[-1]["event"]["data"]["role"] == "repair"
+        report["run_id"] = "repair"
+    app.post(BASE + "report", json=report).raise_for_status()
+    assert flow["tasks"][0]["status"] == "COMPLETED"
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert len(sent) == (3 if repair else 2)
+
+
+def test_wait_can_remind_a_repair_owner_but_never_replay_the_wait(adapter, monkeypatch):
+    app, db, config, flow, sent = adapter
+    steps = [
+        dict(name="send", role="assignee"),
+        dict(name="receipt", role="wait", event="document_received"),
+    ]
+    save(app, "letters", steps).raise_for_status()
+    app.post(BASE + "start", json=dict(START, name="letters")).raise_for_status()
+    claim(flow, "send")
+    flow["tasks"][0]["status"] = "COMPLETED"
+    tid = claim(flow, "receipt")
+    task = flow["tasks"][-1]
+    task.update(taskType="WAIT", inputData={"watch": {"revision": 1}})
+    conductor.tick(db, config, recover=True)
+    assert not sent
+
+    c = config["conductor"]
+    bound = conductor._read(db, c, "wf1")
+    c["replace_watch"] = lambda event, old, new: new["revision"] > old["revision"]
+    conductor.request_wait_repair(db, config, bound, task, "Returned")
+    dispatch.sweep(db, config)
+    ended(monkeypatch)
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert [s["external_id"] for s in sent] == ["maker", "maker"]
+    reminder = sent[-1]["event"]["data"]
+    assert reminder["reminder"] and reminder["role"] == "repair"
+    assert reminder["task_id"] == tid and reminder["wait_event"] == "document_received"
+    report = dict(
+        actor_id="maker",
+        workflow_id="wf1",
+        task_id=tid,
+        outcome="completed",
+        evidence="Resent",
+    )
+    assert app.post(BASE + "report", json=report).status_code == 422
+    app.post(
+        BASE + "report", json=dict(report, watch={"revision": 2})
+    ).raise_for_status()
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert len(sent) == 2
+    assert task["status"] == "IN_PROGRESS"
+    assert conductor.current_watch(db, task) == {"revision": 2}
