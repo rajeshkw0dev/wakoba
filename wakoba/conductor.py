@@ -327,8 +327,11 @@ def _start(database, config, actor, key, body):
 
 
 def _steps(c, flow):
+    native = {"subworkflow": "SUB_WORKFLOW"}
+    if not workflow_templates.is_builtin(c, flow["_template"]):
+        native["wait"] = "WAIT"
     for task in flow["tasks"]:
-        if task["taskType"] not in (c["task"], "SUB_WORKFLOW"):
+        if task["taskType"] != c["task"] and task["taskType"] not in native.values():
             continue
         name = task["referenceTaskName"]
         if task.get("workflowInstanceId", flow["workflowId"]) != flow["workflowId"]:
@@ -336,10 +339,11 @@ def _steps(c, flow):
         if workflow_templates.is_builtin(c, flow["_template"]):
             name = re.sub(r"__\d+$", "", name)
         step = next((s for s in flow["_template"]["steps"] if s["name"] == name), None)
-        if not step or (step["role"] == "subworkflow") != (
-            task["taskType"] == "SUB_WORKFLOW"
-        ):
+        if not step or task["taskType"] != native.get(step["role"], c["task"]):
             raise Error(409, "unknown_step")
+        if step["role"] == "wait":
+            yield task, step, "conductor"
+            continue
         owner = flow["input"][
             "assignee_id" if step["role"] == "assignee" else "requester_id"
         ]
@@ -379,7 +383,9 @@ def _view(database, c, flow):
                         else {}
                     ),
                     owner_id=owner,
-                    owner_name=names.get(owner, owner),
+                    owner_name="Conductor"
+                    if step["role"] == "wait"
+                    else names.get(owner, owner),
                     status=task["status"],
                     **{k: report[k] for k in ("outcome", "evidence") if k in report},
                 )
@@ -477,6 +483,13 @@ def _finish(database, config, flow):
         _handback(db, config, flow, task, step, outcome, result.get("evidence", ""))
 
 
+def _next_wait(flow, step):
+    steps = flow["_template"]["steps"]
+    index = steps.index(step) + 1
+    if index < len(steps) and steps[index]["role"] == "wait":
+        return steps[index]["event"]
+
+
 def _report(database, config, actor, flow, body):
     c = config["conductor"]
     tid = body.get("task_id")
@@ -488,7 +501,9 @@ def _report(database, config, actor, flow, body):
         (
             (t, s)
             for t, s, owner in _steps(c, flow)
-            if t["taskId"] == tid and actor == owner and s["role"] != "subworkflow"
+            if t["taskId"] == tid
+            and actor == owner
+            and s["role"] not in ("subworkflow", "wait")
         ),
         None,
     )
@@ -501,6 +516,27 @@ def _report(database, config, actor, flow, body):
             raise Error(403, "human_decision_required")
         outcome = "approved" if approved else "declined"
     report = dict(outcome=outcome, evidence=_text(body, "evidence"), owner_id=actor)
+    if outcome == "completed" and _next_wait(flow, step):
+        watch = body.get("watch")
+        if (
+            not isinstance(watch, dict)
+            or not 1 <= len(watch) <= 12
+            or not all(
+                re.fullmatch("[a-z][a-z0-9_]{0,62}", k)
+                and (
+                    isinstance(v, str)
+                    and v.strip()
+                    and len(v) <= 256
+                    or type(v) is int
+                    and abs(v) < 2**53
+                )
+                for k, v in watch.items()
+            )
+        ):
+            raise Error(422, "invalid_watch")
+        report["watch"] = watch
+    elif "watch" in body:
+        raise Error(422, "unexpected_watch")
     if (
         task["status"] in ("COMPLETED", "FAILED_WITH_TERMINAL_ERROR")
         and task["outputData"] == report
@@ -631,7 +667,7 @@ def active(database, config, source, event, recipient):
         t["taskId"] == event["id"]
         and t["status"] == "IN_PROGRESS"
         and step["name"] == data["step"]
-        and step["role"] != "subworkflow"
+        and step["role"] not in ("subworkflow", "wait")
         and owner == data["owner_id"] == recipient
         for t, step, owner in _steps(c, flow)
     )
@@ -663,7 +699,7 @@ def _dispatch(database, config, flow):
     for task, step, owner in _steps(c, flow):
         if task["status"] == "COMPLETED":
             previous = task.get("outputData")
-        if task["status"] != "IN_PROGRESS":
+        if task["status"] != "IN_PROGRESS" or step["role"] == "wait":
             continue
         if step["role"] == "subworkflow":
             if task.get("subWorkflowId"):
@@ -691,6 +727,8 @@ def _dispatch(database, config, flow):
             owner_id=owner,
             previous=previous,
         )
+        if event_name := _next_wait(flow, step):
+            data["wait_event"] = event_name
         event = _event(config, tid, data)
         eid, _ = admit(database, sid, event, config)
         dispatch(database, config, eid)

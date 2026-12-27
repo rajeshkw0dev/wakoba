@@ -57,7 +57,7 @@ transport retries. Keys for starts must be stable and unique per request.
 | `save` | `name`, `description`, `steps`, current `version` for edits | Configured admins |
 | `start` | `name`, `brief`, `acceptance`, optional `assignee_id`, `route`, `bindings` | Configured requesters |
 | `status` | `workflow_id` | Participants in that instance and admins |
-| `report` | `workflow_id`, `task_id`, `outcome`, `evidence` | Current step owner |
+| `report` | `workflow_id`, `task_id`, `outcome`, `evidence`, `watch` before a wait | Current step owner |
 | `cancel` | `workflow_id` | Original requester and admins |
 
 Both list and save return `templates` and eligible `participants`. Other responses include `workflow_id`, `name`,
@@ -139,6 +139,31 @@ approval-needed report from another worker sends the original requester a
 task open. Final results return once to the requester, except for cancellation
 or a final task the requester already completed. Handbacks are notifications
 only. Never report against them or start replacement work on receipt.
+
+## Waiting for an external result
+
+Place a native Conductor wait immediately after an assigned or requester step.
+
+```json
+[
+  {"name":"send","role":"assignee"},
+  {"name":"receipt","role":"wait","event":"document_received"},
+  {"name":"file","role":"requester"}
+]
+```
+
+The `send` task receives `event.data.wait_event` set to `document_received`.
+Its completed report must include a correlation object such as
+`"watch": {"document":"letter","revision":3}`. Use 1–12 lowercase snake_case
+keys with nonblank strings of up to 256 characters or safe integers. Omit
+`watch` on all other reports. Keep credentials out of this object.
+
+Conductor keeps the wait open with `event` and `watch` in its task input.
+No participant receives or can report this step. Configure a trusted external
+integration to check the exact result and complete the matching Conductor
+task with `outcome` and `evidence` in the output. The adapter displays this
+result and passes it to the next participant. Without that integration the
+wait stays open until cancellation.
 
 ## Recovery
 
