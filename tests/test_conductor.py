@@ -552,7 +552,10 @@ def test_repair_by_another_owner_requires_original_owner_to_recheck(
     assert len(sent) == 3
 
 
-def test_approval_does_not_reset_repair_limit(adapter, assigned_step):
+@pytest.mark.parametrize("dispatch_immediately", [True, False])
+def test_approval_does_not_reset_repair_limit(
+    adapter, assigned_step, dispatch_immediately
+):
     app, db, config, flow, sent = adapter
     for outcome, evidence in (
         ("blocked", "Missing attachment"),
@@ -561,7 +564,9 @@ def test_approval_does_not_reset_repair_limit(adapter, assigned_step):
     ):
         report = dict(assigned_step, outcome=outcome, evidence=evidence)
         result = app.post(BASE + "report", json=report).raise_for_status().json()
-        dispatch.sweep(db, config)
+        if dispatch_immediately or evidence == "Missing attachment":
+            dispatch.sweep(db, config)
+    dispatch.sweep(db, config)
 
     assert flow["tasks"][0]["status"] == "IN_PROGRESS"
     assert result["steps"][0]["outcome"] == "blocked"
@@ -571,7 +576,12 @@ def test_approval_does_not_reset_repair_limit(adapter, assigned_step):
         "repair",
         "handback",
     ]
-    assert sent[-1]["event"]["data"]["outcome"] == "needs_approval"
+    notice = sent[-1]["event"]["data"]
+    assert notice["outcome"] == (
+        "needs_approval" if dispatch_immediately else "blocked"
+    )
+    if not dispatch_immediately:
+        assert notice["evidence"] == "Attachment still missing"
 
 
 @pytest.mark.parametrize("change", ["cancel", "completed", "needs_approval"])

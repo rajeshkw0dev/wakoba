@@ -557,6 +557,7 @@ def _handback(db, config, flow, task, step, outcome, evidence):
     )
     event = _event(config, "return-" + _digest(data), data)
     admit_handback(db, config["conductor"]["source_id"], event)
+    return event["id"]
 
 
 def _finish(database, config, flow):
@@ -725,10 +726,20 @@ def _report(database, config, actor, flow, body):
                 # An unresolved correction stays actionable but must not wake itself in a loop.
                 state = "blocked" if outcome == "failed" and correctable else outcome
                 updated = dict(note | report, outcome=state)
+                # A newer report invalidates a pending notice. Replace it until
+                # delivery has been attempted, then stop to avoid duplicate wakes.
+                if (
+                    actor != flow["_root_requester"]
+                    and not db.execute(
+                        """SELECT 1 FROM deliveries WHERE source=? AND action=?
+                       AND json_extract(data,'$.attempts') > 0""",
+                        (c["source_id"], note.get("notice")),
+                    ).fetchone()
+                ):
+                    updated["notice"] = _handback(
+                        db, config, flow, task, step, state, report["evidence"]
+                    )
                 _save_note(db, tid, updated)
-                if actor != flow["_root_requester"] and not note.get("escalated"):
-                    _handback(db, config, flow, task, step, state, report["evidence"])
-                    _save_note(db, tid, dict(updated, escalated=True))
         return flow
     # The configured workflow interprets business outcomes in its own branches.
     failed = not workflow_templates.is_builtin(c, flow["_template"]) and outcome in (
