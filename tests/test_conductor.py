@@ -105,11 +105,15 @@ def adapter(tmp_path, monkeypatch):
     )
 
     def api(c, method, path, **kwargs):
+        if method == "POST" and path == "metadata/workflow":
+            config.setdefault("_definitions", []).append(kwargs["json"])
+            return ""
         if method == "POST" and path == "workflow":
             assert not flow
             flow.update(
                 workflowId="wf1",
-                workflowName="document",
+                workflowName=kwargs["json"]["name"],
+                workflowVersion=kwargs["json"]["version"],
                 status="RUNNING",
                 correlationId=kwargs["json"]["correlationId"],
                 input=kwargs["json"]["input"],
@@ -126,7 +130,9 @@ def adapter(tmp_path, monkeypatch):
             task = flow["tasks"][-1]
             assert kwargs["json"]["taskId"] == task["taskId"]
             assert task["status"] == "IN_PROGRESS"
-            task.update(status="COMPLETED", outputData=kwargs["json"]["outputData"])
+            task.update(
+                status=kwargs["json"]["status"], outputData=kwargs["json"]["outputData"]
+            )
             return task["taskId"]
         if method == "DELETE" and path == "workflow/wf1":
             flow.update(status="TERMINATED")
@@ -329,7 +335,11 @@ def test_no_template_or_owner_injection(adapter):
     assert (
         app.post(BASE + "start", json=dict(START, name="unrelated")).status_code == 403
     )
-    app.post(BASE + "start", json=dict(START, assignee_id="other")).raise_for_status()
+    assert (
+        app.post(BASE + "start", json=dict(START, assignee_id="other")).status_code
+        == 403
+    )
+    app.post(BASE + "start", json=START).raise_for_status()
     assert flow["input"]["assignee_id"] == "maker"
     claim(flow, "draft__1")
     flow["input"]["brief"] = "another request"
@@ -360,3 +370,154 @@ def test_missing_instance_does_not_stop_recovery(adapter, monkeypatch):
     conductor.tick(db, c, recover=True)
     assert len(sent) == 1
     assert sent[0]["external_id"] == "maker"
+
+
+def save(app, name, steps, **extra):
+    data = dict(name=name, description="Example", steps=steps, actor_id="observer")
+    data.update(extra)
+    return app.post(BASE + "save", json=data, headers={"Idempotency-Key": uuid4().hex})
+
+
+def test_restricted_template_versions(adapter):
+    app, _, config, _, _ = adapter
+    step = dict(name="write", role="assignee", instruction="Draft a report")
+    child = dict(name="attach", role="subworkflow", workflow="report")
+    assert save(app, "report", [step], actor_id="maker").status_code == 403
+    assert save(app, "document", [step]).status_code == 403
+    for steps in (
+        [step, step],
+        [dict(step, script="ignored")],
+        [dict(step, role="HTTP")],
+        [child],
+    ):
+        assert save(app, "report", steps).status_code == 422
+    assert (
+        save(app, "report", [step])
+        .raise_for_status()
+        .json()["templates"][-1]["version"]
+        == 1
+    )
+    assert save(app, "report", [step]).status_code == 409
+    assert save(app, "report", [step], version=2).status_code == 409
+    save(app, "receipt", [child]).raise_for_status()
+    save(app, "report", [dict(step, role="requester")], version=1).raise_for_status()
+    assert save(app, "folder", [dict(child, workflow="receipt")]).status_code == 422
+    first, parent, update = config["_definitions"]
+    assert first["tasks"][0]["type"] == "SIMPLE" and update["version"] == 2
+    assert parent["tasks"][0]["subWorkflowParam"] == dict(name="report", version=1)
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_approval_uses_trusted_decision(adapter, approved):
+    app, db, config, flow, sent = adapter
+    config["conductor"]["assignees"] = ["other", "requester"]
+    actor = {"actor_id": "requester"}
+    assert app.post(BASE + "list", json=actor).json()["participants"] == [
+        dict(id="other", name="other")
+    ]
+    save(
+        app, "notice", [dict(name="consent", role="approval", instruction="Ask first")]
+    ).raise_for_status()
+    request = dict(START, name="notice", assignee_id="other")
+    for owner in ("maker", "requester"):
+        assert (
+            app.post(BASE + "start", json=dict(request, assignee_id=owner)).status_code
+            == 403
+        )
+    app.post(BASE + "start", json=request).raise_for_status()
+    save(
+        app, "notice", [dict(name="some_change", role="assignee")], version=1
+    ).raise_for_status()
+    assert app.post(BASE + "start", json=request).json()["version"] == 1
+    tid = claim(flow, "consent")
+    conductor.tick(db, config, recover=True)
+    assert sent[0]["external_id"] == "requester"
+    assert sent[0]["event"]["data"]["instruction"] == "Ask first"
+    assert sent[0]["event"]["data"]["role"] == "approval"
+    report = dict(
+        **actor,
+        workflow_id="wf1",
+        task_id=tid,
+        evidence="decision",
+        outcome="completed" if approved else "failed",
+    )
+    for value in (None, "true", 1, not approved):
+        assert (
+            app.post(
+                BASE + "report", json=dict(report, human_approved=value)
+            ).status_code
+            == 403
+        )
+    app.post(
+        BASE + "report", json=dict(report, outcome="needs_approval")
+    ).raise_for_status()
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    result = (
+        app.post(BASE + "report", json=dict(report, human_approved=approved))
+        .raise_for_status()
+        .json()
+    )
+    step = result["steps"][0]
+    assert step["outcome"] == ("approved" if approved else "declined")
+    assert step["status"] == ("COMPLETED" if approved else "FAILED_WITH_TERMINAL_ERROR")
+
+
+def test_only_bound_child_can_dispatch(adapter, monkeypatch):
+    app, db, config, flow, sent = adapter
+    save(app, "drafting", [dict(name="write", role="assignee")]).raise_for_status()
+    save(
+        app, "notice", [dict(name="prepare", role="subworkflow", workflow="drafting")]
+    ).raise_for_status()
+    app.post(BASE + "start", json=dict(START, name="notice")).raise_for_status()
+    child = dict(
+        flow,
+        workflowId="kid",
+        workflowName="drafting",
+        parentWorkflowId="wf1",
+        parentWorkflowTaskId="nested",
+        tasks=[],
+    )
+    claim(child, "write")
+    flow["tasks"] = [
+        dict(
+            taskType="SUB_WORKFLOW",
+            taskId="nested",
+            referenceTaskName="prepare",
+            status="IN_PROGRESS",
+            subWorkflowId="kid",
+        )
+    ]
+    original = conductor._api
+
+    def get(c, method, path, **kwargs):
+        if path == "workflow/kid":
+            return deepcopy(child)
+        if path == "tasks/poll/work_item":
+            return None
+        return original(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", get)
+    child["parentWorkflowTaskId"] = "wrong"
+    assert (
+        app.post(
+            BASE + "status", json=dict(actor_id="maker", workflow_id="kid")
+        ).status_code
+        == 403
+    )
+    child["parentWorkflowTaskId"] = "nested"
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+    assert len(sent) == 1 and sent[0]["event"]["data"]["workflow_id"] == "kid"
+    assert (
+        app.post(
+            BASE + "report",
+            json=dict(
+                actor_id="requester",
+                workflow_id="wf1",
+                task_id="nested",
+                outcome="completed",
+                evidence="ok",
+            ),
+        ).status_code
+        == 403
+    )
