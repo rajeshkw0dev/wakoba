@@ -247,6 +247,34 @@ def test_isolation_and_cancel(adapter):
     assert not sent
 
 
+@pytest.mark.parametrize("matches", [0, 1, 2])
+def test_start_reconciles_lost_response_once(adapter, monkeypatch, matches):
+    app, _, _, flow, _ = adapter
+    calls = []
+    original = conductor._api
+
+    def lost(c, method, path, **kwargs):
+        calls.append((method, path))
+        response = original(c, method, path, **kwargs)
+        if method == "POST":
+            raise httpx.ReadTimeout("lost")
+        return response * matches
+
+    monkeypatch.setattr(conductor, "_api", lost)
+    result = app.post(BASE + "start", json=START)
+    assert calls == [
+        ("POST", "workflow"),
+        ("GET", f"workflow/document/correlated/{flow['correlationId']}"),
+    ]
+    if matches == 1:
+        assert result.raise_for_status().json()["workflow_id"] == "wf1"
+    else:
+        assert result.status_code == 409
+        assert result.json()["code"] == "start_unconfirmed"
+    monkeypatch.setattr(conductor, "_api", original)
+    assert app.post(BASE + "start", json=START).json()["workflow_id"] == "wf1"
+
+
 def test_lost_start_and_unconfirmed_delivery(adapter, monkeypatch):
     app, db, c, flow, sent = adapter
     orig = conductor._api
