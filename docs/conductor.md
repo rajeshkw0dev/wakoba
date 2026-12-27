@@ -126,7 +126,7 @@ pair. Use the same name to reuse a coworker. Conductor runs matching branches
 and all unconditional steps. Wakoba verifies the chosen route, owners, pinned
 versions and both directions of each parent link before dispatch.
 
-A failed step stops a generated sequence. An approval goes to the requester.
+An approval goes to the requester. A human decline stops the sequence.
 The bridge must strip any model-supplied `human_approved` value. Supply
 `human_approved: true` with `completed` or `human_approved: false` with `failed`
 only after an authenticated human decision for that exact task. The resulting
@@ -134,11 +134,16 @@ outcome is `approved` or `declined`. Use `needs_approval` while waiting.
 
 Conductor returns child results to the parent automatically. The next worker
 receives the previous result, including across a child boundary. A blocked or
-approval-needed report from another worker sends the original requester a
-`handback` with the exact task, evidence and root ID. This notice leaves the
-task open. Final results return once to the requester, except for cancellation
-or a final task the requester already completed. Handbacks are notifications
-only. Never report against them or start replacement work on receipt.
+failed assignment stays open on the same task. A single `repair` asks its
+owner for fresh evidence. Integrations can select a different repair owner
+through `repair_roles[workflow][step]`. In that case, completion sends a
+`recheck` to the original owner for an independent decision. A further
+blocker or approval request leaves the task open and notifies the original
+requester once. Check current status before acting on a delivery.
+
+A `handback` is a read-only notice with the task, evidence and root ID.
+Final results return once to the requester, except for cancellation or a
+final task the requester already completed.
 
 ## Waiting for an external result
 
@@ -159,11 +164,14 @@ keys with nonblank strings of up to 256 characters or safe integers. Omit
 `watch` on all other reports. Keep credentials out of this object.
 
 Conductor keeps the wait open with `event` and `watch` in its task input.
-No participant receives or can report this step. Configure a trusted external
+Only a trusted external result can complete this step. Configure the
 integration to check the exact result and complete the matching Conductor
 task with `outcome` and `evidence` in the output. The adapter displays this
 result and passes it to the next participant. Without that integration the
-wait stays open until cancellation.
+wait stays open until cancellation. On verified failure, the integration can
+call `request_wait_repair` and supply a `replace_watch` validator. The previous
+worker then attaches a fresh watch to the same task. Match future results
+against `current_watch` and keep waiting until verified success.
 
 ## Recovery
 

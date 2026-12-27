@@ -360,6 +360,105 @@ def _child(database, c, flow, task):
     return child
 
 
+def _note(db, task_id):
+    row = db.execute(
+        "SELECT note FROM workflow_notes WHERE task=?", (task_id,)
+    ).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def _save_note(db, task_id, note):
+    db.execute(
+        "INSERT OR REPLACE INTO workflow_notes VALUES (?,?)",
+        (task_id, json.dumps(note)),
+    )
+
+
+def _followup(
+    db, config, flow, task, step, owner, evidence, *, recheck=False, watch=None
+):
+    """One durable correction per task or failed watch, independent of wording."""
+    from .dispatch import admit_handback
+
+    tid = task["taskId"]
+    action = ("recheck-" if recheck else "repair-") + _digest(
+        [flow["workflowId"], tid, watch]
+    )
+    role = "recheck" if recheck else "repair"
+    instruction = (
+        "Independently verify the correction before accepting the original step. "
+        if recheck
+        else "Resolve the reported problem within your permissions. Check existing effects first. "
+        "Never repeat an operation blindly or bypass approval. Report fresh evidence on this task. "
+    )
+    if watch:
+        instruction += "Attach a replacement watch for this check. Only an external result can pass it. "
+    elif not recheck and owner != flow["input"][step["role"] + "_id"]:
+        instruction += (
+            "Return the correction for independent recheck. You cannot approve it. "
+        )
+    else:
+        instruction += step.get("instruction", "")
+    note = dict(
+        action=action,
+        role=role,
+        owner_id=owner,
+        instruction=instruction,
+        evidence=evidence,
+    )
+    if not recheck:
+        note["outcome"] = "blocked"
+    if watch:
+        note["watch"] = watch
+    prior = _note(db, tid)
+    if prior.get("action") == action:
+        return
+    data = dict(
+        **note,
+        workflow_id=flow["workflowId"],
+        root_workflow_id=flow["_root_id"],
+        task_id=tid,
+        step=step["name"],
+        name=flow["workflowName"],
+    )
+    if event_name := step.get("event") or _next_wait(flow, step):
+        data["wait_event"] = event_name
+    _save_note(db, tid, note)
+    admit_handback(db, config["conductor"]["source_id"], _event(config, action, data))
+
+
+def current_watch(database, task):
+    with transaction(database) as db:
+        return _note(db, task["taskId"]).get("watch", task["inputData"]["watch"])
+
+
+def request_wait_repair(database, config, flow, task, evidence):
+    """Only the trusted result integration can return an external wait."""
+    c = config["conductor"]
+    previous = None
+    for current, step, owner in _steps(c, flow):
+        if current["taskId"] == task["taskId"]:
+            if (
+                flow["status"] != "RUNNING"
+                or current["status"] != "IN_PROGRESS"
+                or step["role"] != "wait"
+                or not previous
+                or previous[0]["status"] != "COMPLETED"
+                or previous[1]["role"] not in ("assignee", "requester")
+            ):
+                raise Error(409, "inactive_wait")
+            with transaction(database, True) as db:
+                watch = _note(db, task["taskId"]).get(
+                    "watch", task["inputData"]["watch"]
+                )
+                _followup(
+                    db, config, flow, task, step, previous[2], evidence, watch=watch
+                )
+            return
+        previous = current, step, owner
+    raise Error(409, "unknown_wait")
+
+
 def _view(database, c, flow):
     steps = []
     with transaction(database) as db:
@@ -367,12 +466,14 @@ def _view(database, c, flow):
         names = {a["external_id"]: a["name"] for a in state["agents"].values()}
         for task, step, owner in _steps(c, flow):
             tid = task["taskId"]
-            note = db.execute(
-                "SELECT note FROM workflow_notes WHERE task=?", (tid,)
-            ).fetchone()
             report = task.get("outputData") or {}
-            if note and task["status"] == "IN_PROGRESS":
-                report = json.loads(note[0])
+            if task["status"] == "IN_PROGRESS" and (note := _note(db, tid)):
+                report = note
+                if "action" in note:
+                    owner = note["owner_id"]
+                    step = dict(
+                        step, role=note["role"], instruction=note["instruction"]
+                    )
             steps.append(
                 dict(
                     task_id=tid,
@@ -456,6 +557,7 @@ def _handback(db, config, flow, task, step, outcome, evidence):
     )
     event = _event(config, "return-" + _digest(data), data)
     admit_handback(db, config["conductor"]["source_id"], event)
+    return event["id"]
 
 
 def _finish(database, config, flow):
@@ -497,26 +599,35 @@ def _report(database, config, actor, flow, body):
     outcome = body.get("outcome")
     if outcome not in ("completed", "failed", "needs_approval", "blocked"):
         raise Error(422, "invalid_outcome")
+    with transaction(database) as db:
+        note = _note(db, tid)
     selected = next(
         (
-            (t, s)
+            (t, s, owner)
             for t, s, owner in _steps(c, flow)
-            if t["taskId"] == tid
-            and actor == owner
-            and s["role"] not in ("subworkflow", "wait")
+            if t["taskId"] == tid and s["role"] != "subworkflow"
         ),
         None,
     )
     if not selected:
         raise Error(403, "report_forbidden")
-    task, step = selected
+    task, step, owner = selected
+    if task["status"] != "IN_PROGRESS":
+        note = {}
+    if actor != (note["owner_id"] if "action" in note else owner):
+        raise Error(403, "report_forbidden")
+    is_wait = step["role"] == "wait"
+    if is_wait and (note.get("role") != "repair" or not c.get("replace_watch")):
+        raise Error(403, "report_forbidden")
     if step["role"] == "approval" and outcome in ("completed", "failed"):
         approved = body.get("human_approved")
         if type(approved) is not bool or approved != (outcome == "completed"):
             raise Error(403, "human_decision_required")
         outcome = "approved" if approved else "declined"
     report = dict(outcome=outcome, evidence=_text(body, "evidence"), owner_id=actor)
-    if outcome == "completed" and _next_wait(flow, step):
+    if outcome == "completed" and (
+        is_wait or (actor == owner and _next_wait(flow, step))
+    ):
         watch = body.get("watch")
         if (
             not isinstance(watch, dict)
@@ -549,7 +660,12 @@ def _report(database, config, actor, flow, body):
         delivery = db.execute(
             """SELECT d.*, j.reserved FROM deliveries d JOIN jobs j ON j.id=d.id
             WHERE d.source=? AND d.action=?""",
-            (c["source_id"], tid),
+            (
+                c["source_id"],
+                note["action"]
+                if actor != owner or note.get("role") == "recheck"
+                else tid,
+            ),
         ).fetchone()
         if not delivery or state["agents"][delivery["agent"]]["external_id"] != actor:
             raise Error(409, "delivery_unconfirmed")
@@ -568,14 +684,64 @@ def _report(database, config, actor, flow, body):
             not in ("started", "completed")
         ):
             raise Error(409, "start_unconfirmed")
-    if outcome in ("blocked", "needs_approval"):
+    if outcome == "completed" and actor != owner:
+        # A correction cannot complete an independent decision or an external wait.
         with transaction(database, True) as db:
-            db.execute(
-                "INSERT OR REPLACE INTO workflow_notes VALUES (?,?)",
-                (tid, json.dumps(report)),
-            )
-            if actor != flow["_root_requester"]:
-                _handback(db, config, flow, task, step, outcome, report["evidence"])
+            if is_wait:
+                if not c["replace_watch"](
+                    step["event"], note["watch"], report["watch"]
+                ):
+                    raise Error(422, "invalid_replacement")
+                _save_note(db, tid, {"watch": report["watch"]})
+            else:
+                _followup(
+                    db,
+                    config,
+                    flow,
+                    task,
+                    step,
+                    owner,
+                    report["evidence"],
+                    recheck=True,
+                )
+        return flow
+    correctable = (
+        not workflow_templates.is_builtin(c, flow["_template"])
+        and step["role"] != "approval"
+    )
+    if outcome in ("blocked", "needs_approval") or correctable and outcome == "failed":
+        with transaction(database, True) as db:
+            if correctable and outcome != "needs_approval" and "action" not in note:
+                role = (
+                    c.get("repair_roles", {})
+                    .get(flow["workflowName"], {})
+                    .get(step["name"], step["role"])
+                )
+                fixer = flow["input"][role + "_id"]
+                _followup(db, config, flow, task, step, fixer, report["evidence"])
+            elif (
+                note.get("evidence") != report["evidence"]
+                or outcome == "needs_approval"
+            ):
+                # An unresolved correction stays actionable but must not wake itself in a loop.
+                state = "blocked" if outcome == "failed" and correctable else outcome
+                updated = dict(note | report, outcome=state)
+                # Replace stale pending or definitively rejected notices.
+                # Never duplicate an accepted or ambiguous send.
+                if (
+                    actor != flow["_root_requester"]
+                    and not db.execute(
+                        """SELECT 1 FROM deliveries WHERE source=? AND action=?
+                           AND json_extract(data,'$.attempts') > 0
+                           AND NOT (json_extract(data,'$.state') = 'failed'
+                                    AND json_extract(data,'$.reason') IS 'confirmed_rejection')""",
+                        (c["source_id"], note.get("notice")),
+                    ).fetchone()
+                ):
+                    updated["notice"] = _handback(
+                        db, config, flow, task, step, state, report["evidence"]
+                    )
+                _save_note(db, tid, updated)
         return flow
     # The configured workflow interprets business outcomes in its own branches.
     failed = not workflow_templates.is_builtin(c, flow["_template"]) and outcome in (
@@ -645,6 +811,22 @@ def active(database, config, source, event, recipient):
         return False
     data = event["data"]
     flow = _read(database, c, data["workflow_id"])
+    if data.get("action"):
+        with transaction(database) as db:
+            note = _note(db, data["task_id"])
+        return (
+            flow["status"] == "RUNNING"
+            and note.get("action") == data["action"] == event["id"]
+            and note.get("owner_id") == data["owner_id"] == recipient
+            and note.get("outcome") != "needs_approval"
+            and data["root_workflow_id"] == flow["_root_id"]
+            and any(
+                t["taskId"] == data["task_id"]
+                and t["status"] == "IN_PROGRESS"
+                and s["name"] == data["step"]
+                for t, s, _ in _steps(c, flow)
+            )
+        )
     if data.get("role") == "handback":
         if (
             recipient != flow["_root_requester"]
