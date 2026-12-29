@@ -660,6 +660,11 @@ def _finish(database, config, flow):
         # A requester who just verified the outcome already has the result.
         if step["role"] == "requester" and task["status"] == "COMPLETED":
             return
+        # A local integration may already return the result through a linked
+        # task. Check its durable binding in the same transaction as deactivation.
+        handled = config["conductor"].get("handles_terminal_return")
+        if handled and handled(db, flow):
+            return
         result = task.get("outputData") or {}
         outcome = flow["status"].lower()
         if outcome == "failed" and result.get("outcome") == "declined":

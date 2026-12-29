@@ -263,6 +263,28 @@ def test_recovery_returns_terminal_outcome_once_except_cancel(adapter, status):
     assert data["evidence"] == "result"
 
 
+@pytest.mark.parametrize("linked", [True, False])
+def test_only_bound_terminal_returns_are_handled_locally(adapter, linked):
+    app, db, config, flow, sent = adapter
+    calls = []
+
+    def handles_return(conn, run):
+        assert conn.in_transaction
+        calls.append(run["workflowId"])
+        return linked
+
+    config["conductor"]["handles_terminal_return"] = handles_return
+    app.post(BASE + "start", json=START).raise_for_status()
+    claim(flow, "draft__1")
+    flow["status"] = "COMPLETED"
+    flow["tasks"][0].update(status="COMPLETED", outputData={"evidence": "result"})
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert calls == ["wf1"]
+    assert len(sent) == (0 if linked else 1)
+
+
 def test_isolation_and_cancel(adapter):
     app, db, c, flow, sent = adapter
     assert (
