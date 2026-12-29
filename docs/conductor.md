@@ -157,6 +157,12 @@ A `handback` is a read-only notice with the task, evidence and root ID.
 Final results return once to the requester, except for cancellation or a
 final task the requester already completed.
 
+An installation can set `conductor.child_notice_templates` to a list such as
+`["review"]` to send nested `blocked` and `stalled` notices to the requester
+of that child. The default is the root requester. Delivery checks the validated
+binding again on retry. Human decisions, cancellation rights and final results
+stay with the root.
+
 ## Resolving a blocker
 
 On a published worker step, send `blocked` with `dependencies`, an array of

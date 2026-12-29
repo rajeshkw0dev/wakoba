@@ -1171,7 +1171,8 @@ def test_native_grandchild_requires_every_ancestor(adapter, monkeypatch):
     assert status["steps"][0]["evidence"] == "Input needed"
 
 
-def test_bound_route_uses_only_the_selected_child(adapter, monkeypatch):
+@pytest.mark.parametrize("local", [False, True])
+def test_bound_route_uses_only_the_selected_child(adapter, monkeypatch, local):
     app, db, config, root, sent = adapter
     c = config["conductor"]
     c["assignees"] = ["maker", "other", "missing", "requester"]
@@ -1266,6 +1267,11 @@ def test_bound_route_uses_only_the_selected_child(adapter, monkeypatch):
     assert bound["_parent"]["workflowId"] == "middle"
     conductor.tick(db, config, recover=True)
     assert [entry["external_id"] for entry in sent] == ["other"]
+    if local:
+        c["child_notice_templates"] = ["document"]
+    recipient = "maker" if local else "requester"
+    assert conductor._notice_recipient(config, bound, "stalled") == recipient
+    assert conductor._notice_recipient(config, bound, "needs_approval") == "requester"
     blocked = dict(
         actor_id="other",
         workflow_id="leaf",
@@ -1275,7 +1281,17 @@ def test_bound_route_uses_only_the_selected_child(adapter, monkeypatch):
     )
     app.post(BASE + "report", json=blocked).raise_for_status()
     dispatch.sweep(db, config)
-    assert [entry["external_id"] for entry in sent] == ["other", "requester"]
+    assert [entry["external_id"] for entry in sent] == ["other", recipient]
+    event = sent[-1]["event"]
+    assert conductor.active(db, config, "adapter", event, recipient)
+    c["child_notice_templates"] = [] if local else ["document"]
+    assert not conductor.active(db, config, "adapter", event, recipient)
+    assert (
+        app.post(
+            BASE + "cancel", json=dict(actor_id="maker", workflow_id="leaf")
+        ).status_code
+        == 403
+    )
 
 
 def test_route_does_not_require_unused_binding_or_allow_shared_ids(adapter):

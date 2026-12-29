@@ -39,6 +39,7 @@ def check(config):
         or not isinstance(c["requesters"], list)
         or not c["requesters"]
         or not isinstance(c.get("assignees", []), list)
+        or not isinstance(c.get("child_notice_templates", []), list)
     ):
         raise ValueError(
             "Expected private Conductor, dedicated source and distinct participants"
@@ -51,6 +52,7 @@ def check(config):
         *c.get("assignees", []),
         *c["requesters"],
         *c.get("admins", []),
+        *c.get("child_notice_templates", []),
     ]:
         validate("Id", actor)
 
@@ -587,6 +589,18 @@ def _event(config, event_id, data):
     )
 
 
+def _notice_recipient(config, flow, outcome):
+    # Only the bound child may redirect a technical notice. Authority stays at the root.
+    templates = config["conductor"].get("child_notice_templates", ())
+    if (
+        flow.get("parentWorkflowId")
+        and outcome in ("blocked", "stalled")
+        and flow["workflowName"] in templates
+    ):
+        return flow["input"]["requester_id"]
+    return flow["_root_requester"]
+
+
 def _handback(db, config, flow, task, step, outcome, evidence, *, previous=None):
     from .dispatch import admit_handback
 
@@ -597,7 +611,7 @@ def _handback(db, config, flow, task, step, outcome, evidence, *, previous=None)
         task_id=task["taskId"],
         name=flow["workflowName"],
         step=step["name"],
-        owner_id=flow["_root_requester"],
+        owner_id=_notice_recipient(config, flow, outcome),
         outcome=outcome,
         evidence=evidence,
     )
@@ -611,7 +625,7 @@ def _handback(db, config, flow, task, step, outcome, evidence, *, previous=None)
 
 def _sync_notice(db, config, flow, task, step, note):
     """Only a change to the last reported outcome or evidence warrants a new send."""
-    if note["owner_id"] == flow["_root_requester"]:
+    if note["owner_id"] == _notice_recipient(config, flow, note["outcome"]):
         return
     previous = note.get("notice")
     if previous:
@@ -1272,7 +1286,7 @@ def active(database, config, source, event, recipient):
         )
     if data.get("role") == "handback":
         if (
-            recipient != flow["_root_requester"]
+            recipient != _notice_recipient(config, flow, data["outcome"])
             or data["owner_id"] != recipient
             or data["root_workflow_id"] != flow["_root_id"]
             or event["id"] != "return-" + _digest(data)
