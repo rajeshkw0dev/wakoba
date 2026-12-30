@@ -185,6 +185,25 @@ The owner must still verify the evidence and meet the original completion
 requirements. No response grants additional permissions. Unknown starts are
 looked up by correlation and never automatically reissued.
 
+### Withdrawing an obsolete decision request
+
+A trusted local operator who has independently verified that the requested
+action is no longer needed may call
+`conductor.withdraw_approval(database, config, workflow_id, task_id, decision_id, expected_sha256, reason)`.
+Use the source workflow and task IDs, the child HUMAN task ID, the lowercase
+SHA-256 of the exact UTF-8 question in the source evidence, and a short reason
+citing the authority and verified result (1–1,500 characters). Run within the
+single adapter process or while it is stopped. This has no HTTP or agent verb.
+
+Only an unanswered dynamic decision can be withdrawn. The adapter checks the
+original delivery, records the intent and terminates just that child. Recovery
+resumes the same owner once, without recording consent or completing the source
+step. The owner still has to verify the result and respect all remaining holds.
+The return value, resume event and active source step identify the retired card
+with `withdrawn_approval` fields `workflow_id`, `task_id` and `run_id` from the
+original decision. Clients may retire only that pending card. The original
+question remains in the delivery ledger. Template approvals are unaffected.
+
 ## Waiting for an external result
 
 Place a native Conductor wait immediately after an assigned or requester step.
