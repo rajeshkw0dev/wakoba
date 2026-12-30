@@ -1899,6 +1899,11 @@ def test_withdraw_only_dynamic_request_and_resume_once(
     assert event["evidence"] == pending_decision["reason"]
     assert "no approval granted" in event["instruction"]
     assert assigned_step["evidence"] not in event["instruction"]
+    ended(monkeypatch)
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    reminder = sent[-1]["event"]["data"]
+    assert reminder["reminder"] and "withdrawn_approval" not in reminder
     app.post(BASE + "report", json=done).raise_for_status()
     assert flow["tasks"][0]["status"] == "COMPLETED"
     assert "withdrawn_approval" not in flow["tasks"][0]["outputData"]

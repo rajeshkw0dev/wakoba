@@ -1541,6 +1541,8 @@ def step_activity(database, config, task, step, owner, *, recover_flow=None):
                     [recover_flow["workflowId"], tid, action]
                 )
                 data = json.loads(row["event"])["data"]
+                # The original resume retired the card before the owner run started.
+                data.pop("withdrawn_approval", None)
                 data.update(
                     reminder=True,
                     instruction=(
