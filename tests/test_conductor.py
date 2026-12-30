@@ -1,5 +1,6 @@
 """Exercise the adapter through authenticated REST with disposable runtime state."""
 
+import hashlib
 from copy import deepcopy
 from uuid import uuid4
 
@@ -1819,3 +1820,160 @@ def test_cancel_stops_pending_decision(adapter, assigned_step, resolution, monke
     ).raise_for_status()
     conductor.tick(db, config, recover=True)
     assert resolution["status"] == "TERMINATED" and len(sent) == 1
+
+
+@pytest.fixture
+def pending_decision(adapter, assigned_step, resolution, monkeypatch):
+    app, db, config, _, _ = adapter
+    report = dict(assigned_step, outcome="needs_approval", request_decision=True)
+    app.post(BASE + "report", json=report).raise_for_status()
+    conductor.tick(db, config, recover=True)
+    at = recovery.clock() + 31
+    monkeypatch.setattr(recovery, "clock", lambda: at)
+    dispatch.sweep(db, config)
+    api = conductor._api
+
+    def cancel(c, method, path, **kwargs):
+        if method == "DELETE" and path == "workflow/resolution":
+            assert resolution["status"] == "RUNNING"
+            resolution["status"] = "TERMINATED"
+            resolution["tasks"][0]["status"] = "CANCELED"
+            return ""
+        return api(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", cancel)
+    return dict(
+        workflow_id="wf1",
+        task_id=report["task_id"],
+        decision_id=resolution["tasks"][0]["taskId"],
+        expected_sha256=hashlib.sha256(report["evidence"].encode()).hexdigest(),
+        reason="The requester verified an existing signed copy. Receipt A17.",
+    )
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_withdraw_only_dynamic_request_and_resume_once(
+    adapter, assigned_step, resolution, pending_decision, monkeypatch, lost_reply
+):
+    app, db, config, flow, sent = adapter
+    expected = dict(
+        workflow_id="resolution", task_id=pending_decision["decision_id"], run_id="run"
+    )
+    if lost_reply:
+        api = conductor._api
+
+        def disconnect(c, method, path, **kwargs):
+            value = api(c, method, path, **kwargs)
+            if method == "DELETE":
+                raise httpx.ReadTimeout("lost response")
+            return value
+
+        monkeypatch.setattr(conductor, "_api", disconnect)
+        with pytest.raises(httpx.ReadTimeout):
+            conductor.withdraw_approval(db, config, **pending_decision)
+        conductor.tick(db, config, recover=True)
+    else:
+        assert conductor.withdraw_approval(db, config, **pending_decision) == expected
+    assert conductor.withdraw_approval(db, config, **pending_decision) == expected
+    assert resolution["status"] == "TERMINATED"
+    assert not resolution["tasks"][0]["outputData"]
+    assert flow["tasks"][0]["status"] == "IN_PROGRESS"
+    done = dict(
+        assigned_step,
+        outcome="completed",
+        evidence="Verified copy",
+        withdrawn_approval={"run_id": "forged"},
+    )
+    assert app.post(BASE + "report", json=done).status_code == 409
+    for _ in range(2):
+        conductor.tick(db, config, recover=True)
+        dispatch.sweep(db, config)
+    assert len(sent) == 3 and sent[-1]["external_id"] == "maker"
+    event = sent[-1]["event"]["data"]
+    view = app.post(BASE + "status", json=assigned_step).raise_for_status().json()
+    assert (
+        event["withdrawn_approval"]
+        == view["steps"][0]["withdrawn_approval"]
+        == expected
+    )
+    assert event["evidence"] == pending_decision["reason"]
+    assert "no approval granted" in event["instruction"]
+    assert assigned_step["evidence"] not in event["instruction"]
+    app.post(BASE + "report", json=done).raise_for_status()
+    assert flow["tasks"][0]["status"] == "COMPLETED"
+    assert "withdrawn_approval" not in flow["tasks"][0]["outputData"]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "wrong_id",
+        "evidence",
+        "paused",
+        "parent_paused",
+        "answered",
+        "no_receipt",
+        "bad_reason",
+        "unrelated_termination",
+    ],
+)
+def test_withdraw_refuses_unverified_decision(
+    adapter, resolution, pending_decision, problem
+):
+    _, db, config, flow, sent = adapter
+    if problem == "wrong_id":
+        pending_decision["decision_id"] = "other"
+    elif problem == "evidence":
+        pending_decision["expected_sha256"] = "0" * 64
+    elif problem == "paused":
+        resolution["status"] = "PAUSED"
+    elif problem == "parent_paused":
+        flow["status"] = "PAUSED"
+    elif problem == "answered":
+        resolution["tasks"][0]["outputData"] = {"outcome": "declined"}
+    elif problem == "no_receipt":
+        with conductor.transaction(db, True) as conn:
+            conn.execute(
+                "UPDATE deliveries SET execution=NULL WHERE action=?",
+                (pending_decision["decision_id"],),
+            )
+    elif problem == "bad_reason":
+        pending_decision["reason"] = " "
+    else:
+        resolution["status"] = "TERMINATED"
+    before = deepcopy(resolution)
+    with pytest.raises(conductor.Error):
+        conductor.withdraw_approval(db, config, **pending_decision)
+    assert resolution == before and len(sent) == 2
+    with conductor.transaction(db) as conn:
+        assert (
+            "withdrawal"
+            not in conductor._note(conn, pending_decision["task_id"])["resolution"]
+        )
+
+
+def test_real_decline_wins_withdrawal_race(
+    adapter, resolution, pending_decision, monkeypatch
+):
+    _, db, config, flow, sent = adapter
+    api = conductor._api
+
+    def decline(c, method, path, **kwargs):
+        if method == "DELETE":
+            resolution["status"] = "FAILED"
+            resolution["tasks"][0].update(
+                status="FAILED_WITH_TERMINAL_ERROR",
+                outputData=dict(
+                    outcome="declined", owner_id="maker", evidence="Declined"
+                ),
+            )
+            return ""
+        return api(c, method, path, **kwargs)
+
+    monkeypatch.setattr(conductor, "_api", decline)
+    with pytest.raises(conductor.Error):
+        conductor.withdraw_approval(db, config, **pending_decision)
+    conductor.tick(db, config, recover=True)
+    dispatch.sweep(db, config)
+    assert flow["tasks"][0]["outputData"]["outcome"] == "declined"
+    assert len(sent) == 2

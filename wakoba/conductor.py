@@ -407,6 +407,7 @@ def _followup(
     recheck=False,
     watch=None,
     resolved=None,
+    withdrawal=None,
 ):
     """One durable correction per task or failed watch, independent of wording."""
     from .dispatch import admit_handback
@@ -424,7 +425,12 @@ def _followup(
         else "Resolve the reported problem within your permissions. Check existing effects first. "
         "Never repeat an operation blindly or bypass approval. Report fresh evidence on this task. "
     )
-    if resolved:
+    if withdrawal:
+        instruction = (
+            "Request withdrawn, no approval granted. Verify existing results and all remaining holds. "
+            + instruction
+        )
+    elif resolved:
         instruction = (
             "Input request answered. Check each outcome. Keep unresolved work blocked. Continue this step only when safe. "
             + instruction
@@ -455,6 +461,8 @@ def _followup(
     if resolved:
         note["resolved"] = resolved["correlation"]
         note["pending"] = True
+        if withdrawal:
+            note["withdrawn_approval"] = withdrawal["approval"]
     data = dict(
         **{k: v for k, v in note.items() if k != "pending"},
         workflow_id=flow["workflowId"],
@@ -465,6 +473,9 @@ def _followup(
     )
     if event_name := step.get("event") or _next_wait(flow, step):
         data["wait_event"] = event_name
+    if withdrawal:
+        # Keep the exact intent for an idempotent retry, outside the event.
+        note["withdrawal"] = withdrawal
     _save_note(db, tid, note)
     admit_handback(db, config["conductor"]["source_id"], _event(config, action, data))
 
@@ -516,6 +527,8 @@ def _view(database, c, flow):
                     step = dict(
                         step, role=note["role"], instruction=note["instruction"]
                     )
+                    if "withdrawn_approval" in note and "resolution" not in note:
+                        step["withdrawn_approval"] = note["withdrawn_approval"]
             steps.append(
                 dict(
                     task_id=tid,
@@ -878,6 +891,134 @@ def _bind_resolution(database, c, flow):
     return flow
 
 
+def withdraw_approval(
+    database, config, workflow_id, task_id, decision_id, expected_sha256, reason
+):
+    """Trusted local operator only. Withdraw a redundant request, never grant it."""
+    c = config["conductor"]
+    validate("Id", decision_id)
+    validate("Id", task_id)
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 1500:
+        raise Error(422, "invalid_reason")
+    with _CHANGE:
+        flow = _read(database, c, workflow_id)
+        with transaction(database) as db:
+            note = _note(db, task_id)
+        gate = note.get("resolution", {})
+        intent = dict(
+            workflow_id=workflow_id,
+            decision_id=decision_id,
+            expected_sha256=expected_sha256,
+            reason=reason,
+        )
+        if not gate and note.get("withdrawal", {}).get("intent") == intent:
+            return note["withdrawal"]["approval"]
+        selected = [
+            (task, step)
+            for task, step, _ in _steps(c, flow)
+            if task["taskId"] == task_id
+            and task["status"] == "IN_PROGRESS"
+            and step["role"] in ("assignee", "requester")
+        ]
+        if (
+            len(selected) != 1
+            or flow["status"] != "RUNNING"
+            or "_owners" in flow
+            or note.get("outcome") != "needs_approval"
+            or not gate.get("id")
+            or gate["source"] != workflow_id
+            or hashlib.sha256(note["evidence"].encode()).hexdigest() != expected_sha256
+        ):
+            raise Error(409, "approval_mismatch")
+        task, step = selected[0]
+        owner = note["owner_id"]
+        previous = gate.get("withdrawal")
+
+        def check_child():
+            child = _read(database, c, gate["id"])
+            if (
+                child.get("_owners") != {"decision": owner}
+                or child["input"]["source_task"] != task_id
+                or len(child["tasks"]) != 1
+            ):
+                raise Error(409, "approval_mismatch")
+            decision = child["tasks"][0]
+            if (
+                decision["taskId"] != decision_id
+                or decision["taskType"] != "HUMAN"
+                or decision["referenceTaskName"] != "decision"
+                or decision.get("workflowInstanceId", gate["id"]) != gate["id"]
+                or decision.get("outputData")
+                or not (
+                    decision["status"] == "IN_PROGRESS"
+                    or (
+                        child["status"] == "TERMINATED"
+                        and decision["status"] == "CANCELED"
+                    )
+                )
+            ):
+                raise Error(409, "approval_mismatch")
+            return child["status"]
+
+        status = check_child()
+        if status != "RUNNING" and not (previous and status == "TERMINATED"):
+            raise Error(409, "approval_inactive")
+        with transaction(database, True) as db:
+            rows = db.execute(
+                """SELECT e.event, d.agent, d.execution FROM events e
+                   JOIN deliveries d ON d.event_id=e.id AND d.source=e.source
+                   WHERE e.source=? AND e.incoming=? AND d.action=e.incoming""",
+                (c["source_id"], decision_id),
+            ).fetchall()
+            if len(rows) != 1 or not rows[0]["execution"]:
+                raise Error(409, "delivery_unconfirmed")
+            row = rows[0]
+            data = json.loads(row["event"])["data"]
+            execution = json.loads(row["execution"])
+            agent = snapshot(db)[1]["agents"].get(row["agent"], {})
+            if (
+                data.get("role") != "approval"
+                or data.get("task_id") != decision_id
+                or data.get("workflow_id") != gate["id"]
+                or data.get("source_task") != task_id
+                or data.get("source_workflow") != workflow_id
+                or data.get("brief") != note["evidence"]
+                or data.get("owner_id") != owner
+                or agent.get("external_id") != owner
+                or execution["state"] not in ("started", "completed")
+            ):
+                raise Error(409, "delivery_unconfirmed")
+            run_id = execution.get("runtime_run_id")
+            validate("Id", run_id)
+            approval = dict(workflow_id=gate["id"], task_id=decision_id, run_id=run_id)
+            withdrawal = dict(intent=intent, approval=approval)
+            if (previous and previous != withdrawal) or _note(db, task_id) != note:
+                raise Error(409, "approval_mismatch")
+            # A lost DELETE response must be recoverable on the next regular sweep.
+            gate["withdrawal"] = withdrawal
+            _save_note(db, task_id, note)
+        if status == "RUNNING":
+            _api(c, "DELETE", "workflow/" + gate["id"])
+            if check_child() != "TERMINATED":
+                raise Error(409, "withdrawal_unconfirmed")
+        with transaction(database, True) as db:
+            if _note(db, task_id) != note:
+                raise Error(409, "approval_mismatch")
+            _followup(
+                db,
+                config,
+                flow,
+                task,
+                step,
+                owner,
+                reason,
+                recheck=note.get("role") == "recheck",
+                resolved=gate,
+                withdrawal=withdrawal,
+            )
+        return approval
+
+
 def _reconcile_resolution(database, config, flow, task, step, gate):
     c = config["conductor"]
     tid = task["taskId"]
@@ -915,6 +1056,9 @@ def _reconcile_resolution(database, config, flow, task, step, gate):
             )
             _save_note(db, tid, note)
     child = _read(database, c, gate["id"])
+    if "withdrawal" in gate and child["status"] in ("RUNNING", "TERMINATED"):
+        withdraw_approval(database, config, task_id=tid, **gate["withdrawal"]["intent"])
+        return
     if child["status"] == "RUNNING":
         _dispatch(database, config, child, recover=True)
         return
